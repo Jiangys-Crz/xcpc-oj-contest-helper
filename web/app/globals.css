@@ -328,6 +328,10 @@ input,select,textarea,label,.button,.filter-form select,.detail-grid dd,.team-me
 .app-room .room-view .prints-table .short-id{max-width:none;overflow:visible;text-overflow:clip;white-space:nowrap;font-size:13px}
 @media(max-width:760px){.app-room .room-view>.room-tabs{gap:18px}.app-room .room-view>.room-tabs>a{font-size:14px}}
 
+.app-room-rank{background:#f2f3f6}
+.app-room-rank .page-shell{width:100%;max-width:1660px;margin-inline:auto;padding-inline:clamp(14px,4.8vw,70px)}
+.app-room-rank .room-view>.room-tabs{margin-bottom:0;box-shadow:0 0 0 100vmax #fff;clip-path:inset(0 -100vmax)}
+
 /* QOJ-style archive: each contest owns its compact problem strip. */
 .history-list>.page-heading{align-items:center;gap:18px}
 .history-list,.history-archive,.history-legend{--history-ac:#238636;--history-rj:#cf3440;--history-bt:#2563eb;--history-partial:#a85b05;--history-untried:#6b7280}

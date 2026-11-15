@@ -17,6 +17,7 @@ from .receipts import record_receipt, valid_submission_id
 from .storage import read_json, state_directory
 from .submit_context import submission_configuration
 from .submission_confirmation import confirm_submission
+from .submission_languages import CPP_SUFFIXES, cpp23_compiler
 from .submission_results import print_judging_link
 from .session_cookies import honor_judge_response_cookies
 
@@ -29,12 +30,16 @@ def language_id(options: dict, source: Path, requested: str | None) -> str:
         if len(matches) == 1:
             return matches[0]
         raise VPError("Compiler name is missing or ambiguous. Use --lang with a CWNUOJ compiler ID.")
-    preferred = {".cpp": ("cc.cc23o2", "cc.cc20o2", "cc.cc17o2", "cc"),
-                 ".cc": ("cc.cc23o2", "cc.cc20o2", "cc.cc17o2", "cc"),
-                 ".cxx": ("cc.cc23o2", "cc.cc20o2", "cc.cc17o2", "cc"), ".c": ("c",),
-                 ".py": ("py.pypy3", "py.py3", "py"), ".java": ("java",),
-                 ".rs": ("rs", "rust"), ".go": ("go",), ".kt": ("kt",)}
-    for key in preferred.get(source.suffix.lower(), ()):
+    suffix = source.suffix.lower()
+    if suffix in CPP_SUFFIXES:
+        if (selected := cpp23_compiler(options)) is not None:
+            return selected
+        preferred = ("cc.cc20o2", "cc.cc17o2", "cc")
+    else:
+        preferred = {".c": ("c",), ".py": ("py.pypy3", "py.py3", "py"),
+                     ".java": ("java",), ".rs": ("rs", "rust"), ".go": ("go",),
+                     ".kt": ("kt",)}.get(suffix, ())
+    for key in preferred:
         if key in options:
             return key
     raise VPError("CWNUOJ does not offer a default compiler for this file. Specify an available ID with --lang.")
@@ -164,7 +169,7 @@ def main() -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("-p", "--problem")
     parser.add_argument("-y", "--yes", action="store_true", help="confirm the submission without prompting")
-    parser.add_argument("-l", "--lang", help="CWNUOJ compiler ID, e.g. cc.cc20o2 or py.pypy3")
+    parser.add_argument("-l", "--lang", help="CWNUOJ compiler ID, e.g. cc.cc23o2 or py.pypy3")
     args = parser.parse_args()
     try:
         submit(args.source, args.problem, args.lang, **({'assume_yes': True} if args.yes else {}))

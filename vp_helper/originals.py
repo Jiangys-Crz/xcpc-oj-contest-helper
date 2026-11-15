@@ -94,7 +94,9 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
             if "name" in value:
                 return name(value["name"])
             texts = value.get("texts", {})
-            selected = texts.get("en") or texts.get(value.get("fallback_lang"))
+            selected = texts.get("en") or texts.get(value.get("fallback_lang")) or value.get("fallback")
+            if not selected:
+                selected = next((text for text in texts.values() if isinstance(text, str) and text), None)
             if isinstance(selected, str):
                 return selected
         raise ValueError("unsupported localized name")
@@ -127,13 +129,17 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
             else:
                 raise ValueError("missing explicit original team eligibility")
             team_name = name(team.get("name", team.get("team_name")))
-            organization = (name(team["organization"]) if "organization" in team else
-                            organizations_by_id[str(team["organization_id"])])
-            if not isinstance(team.get("members"), list):
+            organization = (name(team["organization"]) if team.get("organization") else
+                            organizations_by_id.get(str(team.get("organization_id")), ""))
+            members_data = team.get("members", [])
+            if not isinstance(members_data, list):
                 raise ValueError("unsupported team identity fields")
-            members = [name(member) for member in team["members"]]
+            members = [name(member) for member in members_data]
+            parts = (organization, team_name, ", ".join(members))
+            display_name = " - ".join(parts if "members" in team and (
+                "organization" in team or "organization_id" in team) else filter(None, parts))
             projected.append({"id": str(team.get("team_id", team.get("id", key))),
-                              "name": f"{organization} - {team_name} - {', '.join(members)}", "official": official,
+                              "name": display_name, "official": official,
                               "organization": organization, "team_name": team_name, "members": members,
                               **({"female": True} if "girl" in groups or team.get("girl") in (True, 1) else {})})
         return {"version": 1, "contest_name": contest.name, "duration": duration,
@@ -338,7 +344,8 @@ def cache_archive_submissions(metadata: dict, submissions: list[Submission]) -> 
 class OriginalReplay:
     """An event timeline accepted only when every final scoring cell agrees."""
 
-    def __init__(self, contest: Contest, teams: list[dict], submissions: list[Submission], expected: list[TeamScore]):
+    def __init__(self, contest: Contest, teams: list[dict], submissions: list[Submission], expected: list[TeamScore],
+                 *, match_ids: bool = False):
         if not teams or not any(team.get('official') is True for team in teams):
             raise VPError('The original contest has no verified official participants; its rank is unavailable.')
         self.problems = list(contest.problems)
@@ -359,11 +366,12 @@ class OriginalReplay:
         self._cache_key = None
         self._cache = None
         final = self._rows(contest, contest.rules.duration, released=True)
-        lookup = {identity(row.name): row for row in final}
-        if len(lookup) != len(final) or len(final) != len(expected):
+        key_for = (lambda row: row.id) if match_ids else (lambda row: identity(row.name))
+        lookup = {key_for(row): row for row in final}
+        if len(lookup) != len(final) or len(final) != len(expected) or len({key_for(row) for row in expected}) != len(expected):
             raise VPError("The original timeline and scoreboard have different teams.")
         for row in expected:
-            actual = lookup.get(identity(row.name))
+            actual = lookup.get(key_for(row))
             if (actual is None or actual.eligible != row.eligible or actual.rank_key != row.rank_key
                     or any(actual.cells[p] != row.cells[p] for p in self.problems)):
                 raise VPError("Original submission events do not reproduce the judge's final scoreboard; live ranking is unavailable.")

@@ -66,12 +66,17 @@ test('room external board persists through listing, editing, authorization and e
 
 test('only supported public pages and ICPC/CCPC formats accept an external board',async t=>{
   const {api,login,body}=fixture(t),owner=await login('owner');
-  const invalid=[false,123,{},'http://board.xcpcio.com/icpc/51st/wuhan','https://board.xcpcio.com.evil.test/icpc/51st/wuhan','https://user:pass@board.xcpcio.com/icpc/51st/wuhan',ICPC+'?token=secret',ICPC+'#rank','https://board.xcpcio.com/data/icpc/51st/wuhan/config.json','https://rank.iccpc.cn/r/not-a-uuid','https://rank.iccpc.cn/upload/outrank_attach/123/rank.json','https://board.xcpcio.com/icpc/%2e%2e/51st/wuhan'];
+  const invalid=[false,123,{},'http://board.xcpcio.com/icpc/51st/wuhan','https://board.xcpcio.com.evil.test/icpc/51st/wuhan','https://user:pass@board.xcpcio.com/icpc/51st/wuhan',ICPC+'?token=secret',ICPC+'#rank','https://board.xcpcio.com/data/icpc/51st/wuhan/config.json','https://rank.iccpc.cn/r/not-a-uuid','https://rank.iccpc.cn/upload/outrank_attach/123/rank.json','https://board.xcpcio.com/icpc/%2e%2e/51st/wuhan','https://board.xcpcio.com/icpc/test/../51st/wuhan'];
   for(const externalRankUrl of invalid)await api('POST','rooms',owner.token,body({externalRankUrl}),400);
   for(const scoringSystem of ['OI','IOI'])await api('POST','rooms',owner.token,body({externalRankUrl:ICPC,scoringSystem}),400);
   const plain=await api('POST','rooms',owner.token,body());assert.equal(plain.externalRankUrl,null);
   const qinhuangdao=await api('POST','rooms',owner.token,body({externalRankUrl:QINHUANGDAO+'/',scoringSystem:'CCPC'}));
   assert.equal(qinhuangdao.externalRankUrl,QINHUANGDAO);
+  for(const path of ['/provincial-contest/2018/zhejiang','/camp/tsinghua/2025/day1']) {
+    const source='https://board.xcpcio.com'+path;
+    const configured=await api('POST','rooms',owner.token,body({externalRankUrl:source+'/'}));
+    assert.equal(configured.externalRankUrl,source);
+  }
   const configured=await api('POST','rooms',owner.token,body({externalRankUrl:ICPC}));
   await api('PATCH',`rooms/${configured.id}`,owner.token,{scoringSystem:'OI'},400);
   assert.equal((await api('PATCH',`rooms/${configured.id}`,owner.token,{scoringSystem:'OI',externalRankUrl:''})).externalRankUrl,null);

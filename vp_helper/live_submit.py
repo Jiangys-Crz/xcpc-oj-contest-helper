@@ -20,6 +20,7 @@ from .receipts import cf_submission_id, cf_submission_ids, record_receipt
 from .storage import read_json, state_directory
 from .submit_context import submission_configuration
 from .submission_confirmation import confirm_submission
+from .submission_languages import CPP_SUFFIXES, cpp23_compiler
 from .submission_results import print_judging_link
 from .cf_forms import form_secrets, honor_response_cookies, safe_url, sign_form, submission_error, submission_target, submission_headers
 
@@ -34,11 +35,16 @@ def compiler_id(form, source: Path, requested: str | None) -> str:
         if len(matches) == 1:
             return matches[0]
         raise VPError("Compiler name is missing or ambiguous; specify its numeric ID with --lang.")
-    prefixes = {".cpp": ("GNU G++23", "GNU G++20", "GNU G++17"), ".cc": ("GNU G++23", "GNU G++20", "GNU G++17"),
-                ".cxx": ("GNU G++23", "GNU G++20", "GNU G++17"), ".c": ("GNU GCC",),
-                ".py": ("PyPy 3", "Python 3"), ".java": ("Java 21", "Java 17", "Java"),
-                ".rs": ("Rust",), ".go": ("Go",), ".kt": ("Kotlin",)}
-    for prefix in prefixes.get(source.suffix.lower(), ()):
+    suffix = source.suffix.lower()
+    if suffix in CPP_SUFFIXES:
+        if (selected := cpp23_compiler(options)) is not None:
+            return selected
+        prefixes = ("GNU G++20", "GNU G++17")
+    else:
+        prefixes = {".c": ("GNU GCC",), ".py": ("PyPy 3", "Python 3"),
+                    ".java": ("Java 21", "Java 17", "Java"), ".rs": ("Rust",),
+                    ".go": ("Go",), ".kt": ("Kotlin",)}.get(suffix, ())
+    for prefix in prefixes:
         for value, label in options.items():
             if label.startswith(prefix):
                 return value

@@ -5,9 +5,7 @@
 @@ -13,0 +15,2 @@
 +from vp_helper.platform_clock import platform_now
 +from vp_helper.submission_results import print_judging_link
-@@ -15,2 +18,18 @@
--import json
--import requests
+@@ -14,0 +18,17 @@
 +try:
 +    # qoj.ac sits behind Cloudflare, which fingerprints the TLS handshake;
 +    # plain requests/urllib3 is rejected with "HTTP 403 / Just a moment...".
@@ -24,32 +22,41 @@
 +    _RequestException = requests.RequestException
 +    _IMPERSONATE = None
 +
++import argparse
+@@ -16 +36,2 @@
+-import requests
 +import time
 +import re
-@@ -17,0 +37 @@
+@@ -17,0 +39 @@
 +from urllib.parse import urljoin, urlsplit
-@@ -18,0 +39,7 @@
+@@ -19,9 +41,29 @@
+-
+-LANG_MAPPING = {
+-    '.cpp': 'C++20',
+-    '.cc': 'C++20',
+-    '.py': 'PyPy3',
+-}
+-
+-with open('contest.json', 'r') as f:
+-    contest = json.load(f)
 +from vp_helper.receipts import qoj_id_from_list, qoj_submission_id, qoj_submission_ids, record_receipt
 +from vp_helper.models import VPError
 +from vp_helper.submit_context import submission_configuration
 +from vp_helper.browser_login import refresh_submission_login
 +from vp_helper.http import WebSession
 +from vp_helper.session_cookies import honor_judge_response_cookies
-+from vp_helper.cf_forms import redact
-@@ -26,2 +53,22 @@
--with open('contest.json', 'r') as f:
--    contest = json.load(f)
-+if len(sys.argv) == 2 and sys.argv[1] in ('-h', '--help'):
-+    print('Usage: submit code.cpp [-y]')
-+    sys.exit(0)
++from vp_helper.cf_forms import redact, safe_url
++from vp_helper.submission_languages import CPP_SUFFIXES, cpp23_compiler
 +
-+if __name__ == '__main__' and (len(sys.argv) not in (2, 3)
-+                              or (len(sys.argv) == 3 and sys.argv[2] not in ('-y', '--yes'))):
-+    print('Usage: submit code.cpp [-y]')
-+    sys.exit(2)
++if __name__ == '__main__':
++    cli = argparse.ArgumentParser(description='Submit to an existing QOJ contest participation')
++    cli.add_argument('source', type=Path)
++    cli.add_argument('-l', '--lang', help='offered compiler name or value')
++    cli.add_argument('-y', '--yes', action='store_true', help='confirm the submission without prompting')
++    args = cli.parse_args()
 +
 +try:
-+    source = Path(sys.argv[1]) if __name__ == '__main__' else None
++    source = args.source if __name__ == '__main__' else None
 +    config_path, contest = submission_configuration(source)
 +    if contest.get('platform') not in (None, 'qoj'):
 +        raise VPError('This directory is not configured for QOJ submissions.')
@@ -61,7 +68,7 @@
 +    refresh_submission_login(config_path, contest, 'qoj')
 +except VPError as exc:
 +    raise SystemExit('submit: ' + str(exc)) from None
-@@ -36,8 +83,70 @@
+@@ -36,8 +78,126 @@
 -def submit(url: str, lang: str, code: str) -> None:
 -    session = requests.Session()
 -    session.headers.update({
@@ -70,6 +77,62 @@
 -    })
 -    response = session.get(url)
 -
++
++def compiler_options(page: LexborHTMLParser) -> dict[str, str] | None:
++    select = page.css_first('select[name="answer_answer_language"]')
++    if select is not None:
++        nodes = select.css('option')
++    else:
++        # The native page can also render the select from a JSON-encoded
++        # option list passed to UOJ's source_code_form_group initializer.
++        setup = re.compile(r'''\.source_code_form_group\(\s*(['"])answer_answer\1\s*,\s*'''
++                           r'''(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")''')
++        for script in page.css('script:not([src])'):
++            match = setup.search(script.text())
++            if match:
++                try:
++                    nodes = LexborHTMLParser(json.loads(match[2])).css('option')
++                except ValueError:
++                    continue
++                break
++        else:
++            return None
++    options = {}
++    for node in nodes:
++        label = node.text(strip=True)
++        value = node.attributes.get('value', label)
++        if value and 'disabled' not in node.attributes:
++            options[value] = label
++    return options
++
++
++def compiler_id(options: dict[str, str] | None, source: Path, requested: str | None) -> str:
++    if requested:
++        if options is None or requested in options:
++            return requested
++        matches = [value for value, label in options.items() if requested.casefold() == label.casefold()]
++        if len(matches) == 1:
++            return matches[0]
++        raise VPError('QOJ does not offer this compiler. Specify a compiler shown on the original problem page.')
++    suffix = source.suffix.lower()
++    if suffix in CPP_SUFFIXES:
++        # QOJ compiles its C++23 language with -O2, including on pages that
++        # do not expose the option list in their HTML.
++        if options is None:
++            return 'C++23'
++        if (selected := cpp23_compiler(options)) is not None:
++            return selected
++        preferred = ('C++20', 'C++17', 'C++14', 'C++11', 'C++', 'C++98', 'C++03')
++    elif suffix == '.py':
++        preferred = ('PyPy3', 'Python3')
++    else:
++        preferred = ()
++    for key in preferred:
++        if options is None or key in options:
++            return key
++    raise VPError('QOJ does not offer a default compiler for this file. Specify --lang.')
++
++
 +def post_form(session, url, fields):
 +    """POST a multipart form body.
 +
@@ -102,7 +165,7 @@
 +    return session.post(url, files=fields, allow_redirects=False, timeout=(10, 40))
 +
 +
-+def submit(url: str, lang: str, code: str, problem: str) -> None:
++def submit(url: str, lang: str | None, code: str | None, problem: str, *, source=None, assume_yes=False) -> None:
 +    origin = 'https://' + urlsplit(contest_base_url).netloc
 +    if (urlsplit(origin).hostname not in ('qoj.ac', 'www.qoj.ac', 'contest.ucup.ac', 'www.contest.ucup.ac')
 +            or urlsplit(origin).username or urlsplit(origin).password or urlsplit(origin).port
@@ -112,12 +175,12 @@
 +    # Set-Cookie values in a scoped jar, never a fixed Cookie request header.
 +    web = WebSession(origin, contest)
 +    try:
-+        return submit_with_session(web, url, lang, code, problem)
++        return submit_with_session(web, url, lang, code, problem, source=source, assume_yes=assume_yes)
 +    finally:
 +        web.session.close()
 +
 +
-+def submit_with_session(web, url: str, lang: str, code: str, problem: str) -> None:
++def submit_with_session(web, url: str, lang: str | None, code: str | None, problem: str, *, source=None, assume_yes=False) -> None:
 +    session = web.session
 +    # Some QOJ versions redirect to the submissions list instead of to an
 +    # assigned ID. Capture the old IDs so an old submission cannot look new.
@@ -140,19 +203,29 @@
 +    # Language pages use their own URL as the native answer form action.
 +    # Keep the original problem URL for receipt matching below.
 +    post_url = response.url if statement_page else url
-@@ -46,5 +155 @@
+@@ -46,5 +206 @@
 -    dynamic_token = ''
 -
 -    if token_node:
 -        dynamic_token = token_node.attributes.get('value', '')
 -
 +    dynamic_token = token_node.attributes.get('value', '') if token_node else ''
-@@ -52,2 +157,2 @@
+@@ -52,2 +208,12 @@
 -        raise RuntimeError('Failed to get token')
 -
 +        print_judging_link(contest_base_url)
 +        raise VPError('QOJ did not provide a submission token. Refresh the browser login; no code was submitted.')
-@@ -64,15 +169,36 @@
++
++    language_name = lang
++    if source is not None:
++        from vp_helper.submission_confirmation import confirm_submission
++        options = compiler_options(parser)
++        lang = compiler_id(options, source, lang)
++        language_name = (options or {}).get(lang, lang)
++        if not confirm_submission(source, contest, problem, language_name, safe_url(post_url), config_path, assume_yes=assume_yes):
++            return
++        code = source.read_text(encoding='utf8')
+@@ -64,15 +230,36 @@
 -    submit_response = session.post(url, files=payload_files)
 -
 -    if submit_response.status_code == 200:
@@ -200,30 +273,37 @@
 +        raise SystemExit('QOJ did not confirm this submission (HTTP ' + str(submit_response.status_code) + '): ' + redact(detail, [dynamic_token, cookie])[:500])
 +    print(f'Submission #{sid}: PENDING', flush=True)
 +    try:
-+        record_receipt(contest, sid, problem, submitted_at, language=lang)
++        record_receipt(contest, sid, problem, submitted_at, language=language_name)
 +    except (VPError, OSError) as exc:
 +        print('Submitted, but the monitor notification failed: ' + str(exc))
 +    print_judging_link(contest_base_url, sid)
-@@ -82 +208 @@
+@@ -82,2 +269,3 @@
 -    if len(sys.argv) not in [2, 3]:
-+    if len(sys.argv) not in (2, 3):
-@@ -85 +211 @@
+-        print('Usage: submit code.cpp [-y]')
++    code_path = args.source
++    if not code_path.is_file():
++        print(f'Error: {code_path} does not exist')
+@@ -85,17 +273,2 @@
 -    
-+
-@@ -87,3 +212,0 @@
+-    file_name = sys.argv[1]
 -    yes_by_default = False
 -    if len(sys.argv) == 3 and sys.argv[-1] == '-y':
 -        yes_by_default = True
-@@ -95 +218 @@
+-
+-    code_path = Path(file_name)
+-    if not code_path.exists():
+-        print(f'Error: {file_name} does not exist')
+-        sys.exit(-1)
 -    
-+
-@@ -99 +222 @@
+-    if code_path.suffix not in LANG_MAPPING:
+-        print(f'Error: unknown suffix {code_path.suffix}')
+-        sys.exit(-1)
 -    
-+
-@@ -101 +224 @@
+-    lang = LANG_MAPPING[code_path.suffix]
 -    problem = code_path.stem[0].capitalize()    
++
 +    problem = code_path.stem[0].capitalize()
-@@ -107,10 +230,6 @@
+@@ -107,14 +280,7 @@
 -    url = contest_base_url + '/problem/' + str(contest_offset + index)
 -    
 -    print('Submission information:')
@@ -234,17 +314,14 @@
 -    print(f'  url:         {url}')
 -
 -    if yes_by_default or confirm('Do you want to continue?'):
-+    problem_id = contest.get('problem_ids', {}).get(problem, contest_offset + index)
-+    url = contest_base_url + '/problem/' + str(problem_id)
-+
-+    from vp_helper.submission_confirmation import confirm_submission
-+    if confirm_submission(code_path, contest, problem, lang, url, config_path,
-+                          **({'assume_yes': True} if len(sys.argv) == 3 else {})):
-@@ -118,3 +237,4 @@
+-        code = code_path.read_text('utf8')
 -        submit(url, lang, code)
 -    else:
 -        print('Aborted.')
-+        try:
-+            submit(url, lang, code, problem)
-+        except (VPError, OSError, UnicodeError) as exc:
-+            raise SystemExit('submit: ' + redact(str(exc), [cookie])) from None
++    problem_id = contest.get('problem_ids', {}).get(problem, contest_offset + index)
++    url = contest_base_url + '/problem/' + str(problem_id)
++
++    try:
++        submit(url, args.lang, None, problem, source=code_path, assume_yes=args.yes)
++    except (VPError, OSError, UnicodeError) as exc:
++        raise SystemExit('submit: ' + redact(str(exc), [cookie])) from None

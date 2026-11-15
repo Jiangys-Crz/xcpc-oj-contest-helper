@@ -134,3 +134,19 @@ test('Qinhuangdao mirror resolves the published original archive unless the room
   assert.equal(roomBoardSource({...room,contest_url:'https://codeforces.com/gym/12345'}),null);
   assert.equal(buildVirtualBoard({...room,duration_seconds:700},[],undefined,archive,null,start+600e3).originalAvailable,false);
 });
+
+test('XCPCIO matches reordered and width/case variant labels by identity',()=>{
+  const source={metadata:{...archive.metadata,source_format:'xcpcio',problems:['ｂ','Ｃ','ａ']},
+    events:archive.events.map(event=>({...event,problem:{A:'ａ',B:'ｂ',C:'Ｃ'}[event.problem]!}))};
+  const history={participant_key:'vp',participant_name:'VP',participant_members_json:'[]',
+    problems_json:'["A","B","C"]'};
+  const now=start+130000;
+  const view=buildVirtualBoard(room,[history],'vp',source,null,now);
+  assert.equal(view.originalAvailable,true);
+  assert.deepEqual(view.problems.map(({label,accepted})=>[label,accepted]),[['A',50],['B',1],['C',0]]);
+  assert.equal(view.rows.find(row=>row.id==='original:0')?.cells.B.solveTime,1);
+  for (const problems of [['A','B','X'],['A','Ｂ','b']]) {
+    const invalid={...history,problems_json:JSON.stringify(problems)};
+    assert.equal(buildVirtualBoard(room,[invalid],'vp',source,null,now).originalAvailable,false);
+  }
+});

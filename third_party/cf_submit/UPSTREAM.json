@@ -18,7 +18,7 @@
     "Standalone submit entry",
     "Per-directory Gym contest and existing login cookie",
     "HTTPS URLs",
-    "Compiler choices from platform form",
+    "Compiler choices from the platform form, with C++23 -O2 preferred where available",
     "Removed upstream local problem-testing helper and its CLI command",
     "Bundled README describes the installed submit entry",
     "Normalized trailing whitespace without changing program behavior",

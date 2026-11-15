@@ -405,6 +405,13 @@ class SubmitTests(IsolatedState):
         self.assertIn('Check judging results here:', output.getvalue())
         self.assertNotIn('sid=', output.getvalue())
 
+    def test_cpp23_variants_precede_optimized_cpp20(self):
+        options = {'cc.cc20o2': 'C++20 (O2)', 'cc.cc23': 'C++23', 'cc.cc23o2': 'C++23'}
+        self.assertEqual(hydro_submit.language_id(options, self.source, None), 'cc.cc23o2')
+        options.pop('cc.cc23o2')
+        self.assertEqual(hydro_submit.language_id(options, self.source, None), 'cc.cc23')
+        self.assertEqual(hydro_submit.language_id(options, self.source, 'cc.cc20o2'), 'cc.cc20o2')
+
     def test_single_post_dynamic_language_and_hex_receipt(self):
         self.assertEqual(hydro_submit.submit(self.source), RID)
         self.api.web.session.post.assert_called_once()

@@ -1,10 +1,30 @@
-"""Preserve native compiler labels without inferring historical source types."""
+"""Select offered compilers and preserve native labels on submission records."""
 from __future__ import annotations
 
+import re
+from unicodedata import normalize
+
+
+CPP_SUFFIXES = frozenset(('.cpp', '.cc', '.cxx'))
 NOWCODER_LANGUAGES = {"2": "C++（clang++18）", "38": "C++(g++ 13)", "39": "C(gcc 10)",
                      "1": "C", "4": "Java", "11": "Python3", "25": "pypy3",
                      "17": "Go", "27": "Rust", "29": "Kotlin"}
 _HEADERS = {"language", "lang", "compiler", "programming language", "语言", "编译语言", "编译器"}
+_CPP23 = re.compile(r'(?:c|g|gnu|clang)\+\+\s*(?:23|2b)(?!\d)|^cc\.cc(?:23|2b)(?!\d)')
+_O2 = re.compile(r'(?<![a-z])o2(?!\d)')
+
+
+def cpp23_compiler(options: dict[str, str]) -> str | None:
+    """Prefer a C++23 entry marked O2, then any offered C++23 entry."""
+    first = None
+    for key, label in options.items():
+        native = (normalize('NFKC', key).casefold(), normalize('NFKC', str(label)).casefold())
+        if any(_CPP23.search(value) for value in native):
+            if any(_O2.search(value) for value in native):
+                return key
+            if first is None:
+                first = key
+    return first
 
 
 def language_name(value, platform=None):

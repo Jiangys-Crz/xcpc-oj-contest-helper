@@ -29,19 +29,21 @@ from .submission_languages import NOWCODER_LANGUAGES
 # Standard input/output judge (codeJudgeType 0). These IDs and names are also
 # present in the site's editor. Other judge types need their own templates.
 LANGUAGES = NOWCODER_LANGUAGES
+# Nowcoder's ACM editor advertises clang++ 18 (2) as C++23 with -O2.
+DEFAULT_CPP = "2"
 
 
 def language_id(source: Path, requested: str | None) -> str:
     if requested:
         if requested in LANGUAGES:
             return requested
-        aliases = {"cpp": "2", "clang": "2", "gcc": "38", "g++": "38", "python3": "11", "pypy3": "25"}
+        aliases = {"cpp": DEFAULT_CPP, "clang": DEFAULT_CPP, "gcc": "38", "g++": "38", "python3": "11", "pypy3": "25"}
         selected = aliases.get(requested.casefold())
         matches = [key for key, label in LANGUAGES.items() if label.casefold() == requested.casefold()]
         if selected or len(matches) == 1:
             return selected or matches[0]
         raise VPError("Unknown Nowcoder compiler. Use --lang with a supported compiler ID.")
-    selected = {".cpp": "2", ".cc": "2", ".cxx": "2", ".c": "1", ".py": "11", ".java": "4",
+    selected = {".cpp": DEFAULT_CPP, ".cc": DEFAULT_CPP, ".cxx": DEFAULT_CPP, ".c": "1", ".py": "11", ".java": "4",
                 ".go": "17", ".rs": "27", ".kt": "29"}.get(source.suffix.lower())
     if not selected:
         raise VPError("No default Nowcoder compiler for this file. Specify --lang.")
@@ -149,7 +151,7 @@ def main() -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("-p", "--problem")
     parser.add_argument("-y", "--yes", action="store_true", help="confirm the submission without prompting")
-    parser.add_argument("-l", "--lang", help="Nowcoder compiler ID: 2 clang++, 38 g++, 11 Python3, 25 PyPy3, 4 Java")
+    parser.add_argument("-l", "--lang", help="Nowcoder compiler ID: 2 (default C++23 -O2), 38 g++, 11 Python3, 25 PyPy3, 4 Java")
     args = parser.parse_args()
     try:
         submit(args.source, args.problem, args.lang, **({'assume_yes': True} if args.yes else {}))

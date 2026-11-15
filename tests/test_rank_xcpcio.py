@@ -104,6 +104,56 @@ class XCPCIOImportTests(unittest.TestCase):
         self.assertEqual(len(final), 2)
         self.assertEqual(events[2].time, 180.999)
 
+    def test_legacy_exports_without_members_or_submission_ids_and_with_late_practice(self):
+        config, _, _, runs = deepcopy(self.data)
+        config['options'] = {}
+        teams = [{'team_id': 'E70', 'name': 'Legacy', 'official': 1}]
+        records = [dict(run, status='REJECTED' if idx == 2 else run['status'], timestamp=run['timestamp']/1000)
+                   for idx, run in enumerate(runs) if run['team_id'] == 'E70']
+        for run in records:
+            del run['id']
+        records.append({**records[-1], 'timestamp': 18000})
+        records.append({**records[-1], 'timestamp': 22000})
+        metadata, events, final = self.parse((config, teams, None, records))
+        self.assertEqual(metadata['teams'][0]['members'], [])
+        self.assertEqual(metadata['teams'][0]['name'], 'Legacy')
+        self.assertEqual(len({event.id for event in events}), 4)
+        self.assertEqual(events[2].verdict, 'WRONG-ANSWER')
+        self.assertEqual(final[0].solved, 1)
+
+    def test_named_groups_keyed_runs_inline_organizations_and_native_problem_labels(self):
+        config, _, _, _ = deepcopy(self.data)
+        config['problems'] = [{'id': 100, 'label': 'ｂ'}, {'id': '101', 'label': 'a'}]
+        config['group'] = {'participant': '邀请队伍', 'province': '省赛队伍'}
+        config['organizations'] = [{'id': 123, 'name': {'fallback': 'Example University'}}]
+        config['options']['submission_timestamp_unit'] = 'microsecond'
+        teams = {
+            'one': {'team_name': 'Shared name', 'organization_id': 123, 'group': ['participant']},
+            'two': {'team_name': 'Shared name', 'organization_id': '123', 'group': ['participant', 'province']},
+            'jury': {'team_name': 'Jury', 'official': False, 'unofficial': False},
+        }
+        runs = {
+            'a': {'team_id': 'one', 'problem_id': 100, 'timestamp': 61_000_000, 'status': 'AC'},
+            'b': {'team_id': 'two', 'problem_id': 'Ａ', 'timestamp': 60_000_250, 'status': 'AC'},
+            'c': {'team_id': 'one', 'problem_id': '101', 'timestamp': 60_000_000, 'status': 'AC', 'is_ignore': True},
+            'd': {'team_id': 'one', 'problem_id': '101', 'timestamp': 60_000_500, 'status': 'PE'},
+        }
+        metadata, events, final = self.parse((config, teams, None, runs))
+        self.assertEqual(metadata['problems'], ['A', 'B'])
+        self.assertEqual(metadata['problem_ids'], {'100': 'B', '101': 'A'})
+        self.assertEqual([team['organization'] for team in metadata['teams']], ['Example University'] * 2)
+        self.assertEqual([event.problem for event in events], ['B', 'A', 'A', 'A'])
+        self.assertAlmostEqual(events[1].time, 60.00025)
+        self.assertEqual(events[1].id, 'b')
+        self.assertEqual([row.solved for row in final], [1, 1])
+        self.assertEqual(final[0].cells['A'].tries, 0)
+
+    def test_xcpcio_accepts_only_unambiguous_native_problem_matches(self):
+        config, teams, organizations, runs = deepcopy(self.data)
+        config['problems'][1]['label'] = 'ａ'
+        with self.assertRaises(VPError):
+            self.parse((config, teams, organizations, runs))
+
     def test_qinhuangdao_archive_seconds_eligibility_and_total_penalty(self):
         config, _, _, runs = deepcopy(self.data)
         config['options'] = {'calculation_of_penalty': 'accumulate_in_seconds_and_finally_to_the_minute'}
@@ -167,7 +217,7 @@ class XCPCIOImportTests(unittest.TestCase):
     def test_pending_unknown_or_invalid_events_are_rejected(self):
         changes = [
             {'status': 'PENDING'}, {'status': 'UNAVAILABLE'}, {'status': 'UNKNOWN'},
-            {'timestamp': float('nan')}, {'timestamp': -1}, {'timestamp': 18000000},
+            {'timestamp': float('nan')}, {'timestamp': -1}, {'timestamp': '18000000'},
             {'timestamp': True}, {'id': ''}, {'id': None}, {'problem_id': 'unknown'},
         ]
         for change in changes:

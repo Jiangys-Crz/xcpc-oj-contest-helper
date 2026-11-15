@@ -44,10 +44,10 @@ function externalRankUrl(raw:unknown,system:string):string|null {
   if(!['ICPC','CCPC'].includes(system))return fail(400,'外榜仅支持 ICPC / CCPC 赛制');
   let url:URL;
   try {url=new URL(value);} catch {return fail(400,'外榜链接无效');}
-  if(url.protocol!=='https:' || url.username || url.password || url.port || url.search || url.hash || /[\\\s%]/.test(value))return fail(400,'请使用 HTTPS 外榜页面链接');
-  const board=url.hostname==='board.xcpcio.com' && /^\/(?:icpc|ccpc)\/[A-Za-z0-9][A-Za-z0-9_-]*(?:\/[A-Za-z0-9][A-Za-z0-9_-]*)+\/?$/.test(url.pathname);
+  if(url.protocol!=='https:' || url.username || url.password || url.port || url.search || url.hash || /[\\\s%]|\/\.{1,2}(?:\/|$)/.test(value))return fail(400,'请使用 HTTPS 外榜页面链接');
+  const board=url.hostname==='board.xcpcio.com' && /^\/(?:icpc|ccpc|provincial-contest|camp)(?:\/[A-Za-z0-9][A-Za-z0-9_-]*){2,}\/?$/.test(url.pathname);
   const ccpc=url.hostname==='rank.iccpc.cn' && /^\/r\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/?$/i.test(url.pathname);
-  if(!board && !ccpc)return fail(400,'外榜支持 board.xcpcio.com 的 ICPC / CCPC 或 rank.iccpc.cn/r/… 页面链接');
+  if(!board && !ccpc)return fail(400,'外榜支持 board.xcpcio.com 的赛事页面或 rank.iccpc.cn/r/… 页面链接');
   return `https://${url.hostname}${(ccpc?url.pathname.toLowerCase():url.pathname).replace(/\/$/,'')}`;
 }
 export function contestUrl(raw: unknown, roomsOnly = false): string {

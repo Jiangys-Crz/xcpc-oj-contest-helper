@@ -20,7 +20,7 @@ export type VirtualBoard={
 type Snapshot={elapsed:number;released:boolean;revealed:string[];rows:VirtualRow[]};
 type Team={id:string;name:string;official:boolean;organization?:string;team_name?:string;members?:string[];female?:boolean};
 type Archive={
-  metadata:{duration:number;problems:string[];penalty_minutes:number;penalty_rounding:string;medals?:Record<'gold'|'silver'|'bronze',number>;teams:Team[]};
+  metadata:{duration:number;problems:string[];penalty_minutes:number;penalty_rounding:string;source_format?:string;medals?:Record<'gold'|'silver'|'bronze',number>;teams:Team[]};
   events:{team:string;id:string;problem:string;time:number;verdict:string}[];
 };
 
@@ -31,7 +31,8 @@ export function roomBoardSource(room:Row):string|null {
   return null;
 }
 
-const archiveCache=new Map<string,{value:Promise<Archive|null>;expires:number;last?:Archive}>();
+const archiveCache=new Map<string,{value:Promise<Archive|null>;expires:number;last?:Archive;bytes:number}>();
+const archiveCacheBudget=64*1024*1024;
 let pendingArchives=0;
 export function loadRoomArchive(url:string):Promise<Archive|null> {
   const now=Date.now(),existing=archiveCache.get(url);
@@ -50,16 +51,26 @@ export function loadRoomArchive(url:string):Promise<Archive|null> {
   pendingArchives++;
   const value:Promise<Archive|null>=promisify(execFile)('python3',['-m','vp_helper.board_export',url],{
     cwd:packagedExists?packaged:root,env:{...process.env,PYTHONPATH:pythonPath,PYTHONDONTWRITEBYTECODE:'1'},
-    timeout:25000,maxBuffer:12*1024*1024
+    timeout:25000,maxBuffer:32*1024*1024
   }).then(({stdout})=>{
     const archive=JSON.parse(stdout) as Archive;
     entry.last=archive;
+    entry.bytes=Buffer.byteLength(stdout);
+    if (archiveCache.get(url)===entry) {
+      let bytes=Array.from(archiveCache.values()).reduce((total,item)=>total+item.bytes,0);
+      for (const [key,item] of archiveCache) {
+        if (bytes<=archiveCacheBudget) break;
+        if (key===url || !item.bytes) continue;
+        archiveCache.delete(key);
+        bytes-=item.bytes;
+      }
+    }
     return archive;
   }).catch(()=>{
     entry.expires=Date.now()+30000;
     return entry.last??null;
   }).finally(()=>{pendingArchives--;});
-  const entry={value,expires:now+30*60000,last:existing?.last};
+  const entry={value,expires:now+30*60000,last:existing?.last,bytes:existing?.bytes??0};
   archiveCache.set(url,entry);
   return entry.last?Promise.resolve(entry.last):value;
 }
@@ -99,15 +110,30 @@ export function normalizeRoomSnapshot(value:unknown,problems:string[],room:Row,a
   return {elapsed:data.elapsed!,released:data.released,revealed,rows};
 }
 
+function matchArchiveProblems(archive:Archive,native:string[]):Archive|null {
+  const original=archive.metadata.problems;
+  if (!native.length || JSON.stringify(native)===JSON.stringify(original)) return archive;
+  if (archive.metadata.source_format!=='xcpcio' || native.length!==original.length) return null;
+  const key=(label:string)=>label.normalize('NFKC').trim().toLowerCase();
+  const byKey=new Map(native.map(label=>[key(label),label]));
+  const labels=original.map(label=>byKey.get(key(label)));
+  if (byKey.has('') || labels.includes(undefined) || new Set(labels).size!==native.length) return null;
+  const byOriginal=new Map(original.map((label,index)=>[label,labels[index]!]));
+  return {
+    metadata:{...archive.metadata,problems:native},
+    events:archive.events.map(event=>({...event,problem:byOriginal.get(event.problem)!})),
+  };
+}
+
 export function buildVirtualBoard(room:Row,histories:Row[],myId:string|undefined,archive:Archive|null,snapshot:Snapshot|null,at=Date.now()):VirtualBoard {
   const initialTiming=roomTiming(room,at);
   const nativeProblems:string[]=JSON.parse(histories.find(row=>row.problems_json)?.problems_json||'[]');
   const nativeRules:Row=JSON.parse(histories.find(row=>row.rules_json)?.rules_json||'{}');
   const sourceUrl=roomBoardSource(room);
   if (archive && (room.duration_seconds && archive.metadata.duration!==initialTiming.durationSeconds
-      || nativeProblems.length && JSON.stringify(nativeProblems)!==JSON.stringify(archive.metadata.problems)
       || nativeRules.penalty_minutes!==undefined && nativeRules.penalty_minutes!==archive.metadata.penalty_minutes
       || nativeRules.compile_penalty)) archive=null;
+  if (archive) archive=matchArchiveProblems(archive,nativeProblems);
   if (sourceUrl) snapshot=null;
   const contest=archive?{...room,duration_seconds:archive.metadata.duration}:room;
   const timing=roomTiming(contest,at),started=at>=Date.parse(room.starts_at);

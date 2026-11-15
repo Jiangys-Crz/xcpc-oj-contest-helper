@@ -1,7 +1,6 @@
 """Public room scoreboard projection and standalone archive export for the web service."""
 import json
 import sys
-from dataclasses import asdict
 from urllib.parse import urlsplit
 
 from .models import VPError
@@ -34,11 +33,14 @@ def external_archive(page):
     page = source_url(page)
     provider = rank_xcpcio if urlsplit(page).netloc == 'board.xcpcio.com' else rank_ccpc
     metadata, events, _ = provider.load(page, None)
-    return {'metadata': metadata, 'events': [asdict(event) for event in events]}
+    return {'metadata': metadata, 'events': [
+        {'id': event.id, 'team': event.team, 'problem': event.problem, 'time': event.time, 'verdict': event.verdict}
+        for event in events
+    ]}
 
 
 if __name__ == '__main__':
     try:
-        print(json.dumps(external_archive(sys.argv[1]), ensure_ascii=False, allow_nan=False))
+        print(json.dumps(external_archive(sys.argv[1]), ensure_ascii=False, allow_nan=False, separators=(',', ':')))
     except VPError as error:
         sys.exit(str(error))

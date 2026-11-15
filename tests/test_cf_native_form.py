@@ -98,6 +98,22 @@ class NativeFormTests(unittest.TestCase):
         self.assertEqual(fields['_tta'],'267')
         self.assertEqual(fields['csrf_token'],TOKEN)
 
+    def test_vp_and_live_prefer_optimized_cpp23_but_allow_an_explicit_id(self):
+        from vp_helper.live_submit import compiler_id
+
+        page = PAGE.replace('</select>\n<input type="file"',
+                            '<option value="91">GNU G++23</option>'
+                            '<option value="92">C++23 (-O2)</option></select>\n<input type="file"')
+        form = BeautifulSoup(page, 'html.parser').select_one('form')
+        self.assertEqual(compiler_id(form, self.source, None), '92')
+        self.assertEqual(compiler_id(form, self.source, '73'), '73')
+        for requested, expected in (('cpp', '92'), ('73', '73')):
+            browser = Browser(page)
+            with patch('builtins.input', return_value='y'), patch('sys.stdout', io.StringIO()):
+                self.assertTrue(self.module.submit_problem(browser, '728585', requested, str(self.source), -1,
+                                                           expected_problem='L'))
+            self.assertEqual(browser.posts[0][1]['programTypeId'], expected)
+
     def test_signature_and_secret_collection_use_actual_host_and_path(self):
         transport=session()
         transport.cookies.set('39ce7','abc',domain='www.codeforces.com',path='/')

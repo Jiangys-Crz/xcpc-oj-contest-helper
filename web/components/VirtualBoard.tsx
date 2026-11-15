@@ -1,9 +1,11 @@
 'use client';
 
-import {useId,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
-import {ExternalLink,ListOrdered,LockKeyhole,Pin,Search,Users,X} from 'lucide-react';
+import {memo,useId,useLayoutEffect,useMemo,useRef,useState,type CSSProperties,type UIEvent} from 'react';
+import {ExternalLink,EyeOff,Filter,Info,ListOrdered,LockKeyhole,Pin,RefreshCw,Search,Users,X} from 'lucide-react';
 import {useResource} from './api';
-import {Empty,ErrorBox,Loading} from './shared';
+import {dateTime,Empty,ErrorBox,Loading} from './shared';
+import {roomPhase,roomPhaseLabel} from './roomStatus';
+import type {Room} from './types';
 import type {VirtualBoard as Board,VirtualRow} from '../lib/virtual-board';
 import styles from './VirtualBoard.module.css';
 
@@ -11,6 +13,8 @@ const categories={official:'Official',starred:'Unofficial',vp:'Room VP'};
 const medals={gold:'金牌',silver:'银牌',bronze:'铜牌'};
 const summaries=[['submitted','提交','Submitted'],['attempted','尝试','Attempted'],['accepted','通过','Accepted'],['first','首答','First solve'],['last','末答','Last solve']] as const;
 const text=(value:number|null|undefined)=>value??'—';
+const formatElapsed=(seconds:number)=>[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60]
+  .map(value=>String(value).padStart(2,'0')).join(':');
 
 function BoardRow({row,board,pin}:{row:VirtualRow;board:Board;pin?:'mine'|'search'}) {
   const points=['OI','IOI'].includes(board.scoringSystem);
@@ -19,41 +23,39 @@ function BoardRow({row,board,pin}:{row:VirtualRow;board:Board;pin?:'mine'|'searc
   const slots=row.problemSlots??board.problems.map(({label})=>({label,cell:label?row.cells[label]:undefined,first:false}));
   const medalTitle=row.medal?`${row.kind==='vp'?'VP 参考 · ':''}${board.medalState==='provisional'?'暂列':''}${medals[row.medal]}`:undefined;
   return <article className={styles.row} data-pinned={pin??'false'} aria-label={`${pin==='mine'?'My rank · ':''}${row.name} · ${rank}`}>
-    <div className={styles.sidebar}>
-      <div className={styles.people}>
-        <div className={styles.metadata}><span className={styles[row.kind]}>{category}</span>
-          {pin==='mine'&&<strong><Pin size={12}/>我的排名 · My rank</strong>}
-          {row.waiting&&<span>Awaiting sync</span>}
-        </div>
-        {!!row.members?.length&&<div className={styles.members} title={row.members.join('、')}>
-          <Users size={12} aria-hidden="true"/><span>{row.members.join('、')}</span>
-        </div>}
-      </div>
-      <div className={styles.metrics}>
-        <strong className={styles.rank} data-medal={row.medal} data-starred={row.kind==='starred'} title={medalTitle}>{rank}</strong>
-        {points?<strong className={styles.score}>{text(row.points)}</strong>:<><strong>{row.solved}</strong><strong className={styles.penalty}>{row.penalty}</strong></>}
-      </div>
+    <div className={styles.people}>
+      {!!row.members?.length&&<div className={styles.members} title={row.members.join('、')}>
+        <Users size={14} aria-hidden="true"/><span>{row.members.join('、')}</span>
+      </div>}
     </div>
-    <div className={styles.results}>
-      <div className={styles.identity}>
-        {row.organization&&<strong className={styles.organization} title={row.organization}>{row.organization}</strong>}
-        <div className={styles.team} title={row.name}><strong>{row.name}</strong></div>
-      </div>
-      <div className={styles.problems}>{slots.map(({label,cell,first:anonymousFirst},index)=>{
-        const first=anonymousFirst||(label&&row.first?.includes(label));
-        const kind=cell?.solved?(first?'first':'accepted'):cell?.pending?'pending':cell?.tries?'wrong':'empty';
-        const attempts=(cell?.tries??0)+(cell?.pending??0);
-        const result={first:'First solve',accepted:'Accepted',pending:'Pending',wrong:'Incorrect',empty:label?'Untried':'Hidden'}[kind];
-        const description=[label||'Hidden problem',result,attempts?`${attempts} submissions`:'',cell?.solveTime!=null?`${cell.solveTime} min`:''].filter(Boolean).join(' · ');
-        return <span key={index} className={styles.cell} data-result={kind} title={description} aria-label={description}>
-          {points&&cell?.points!=null?cell.points:kind==='empty'?label||'?':<>
-            {attempts>0&&<span className={styles.attempts}>{attempts}</span>}
-            <span>{cell?.solveTime!=null?`${cell.solveTime}′`:cell?.solved?'✓':kind==='pending'?'?':'−'}</span>
-            {first&&<span className={styles.star} aria-hidden="true">★</span>}
-          </>}
-        </span>;
-      })}</div>
+    <div className={styles.identity}>
+      <span className={styles.teamMarker} data-kind={row.kind} data-female={row.female} role="img" aria-label={category} title={category}/>
+      {row.organization&&<strong className={styles.organization} title={row.organization}>{row.organization}</strong>}
+      <span className={styles.team} title={row.name}>{row.name}</span>
+      {pin==='mine'&&<span className={styles.pinLabel} title="My rank"><Pin size={12}/>我的排名</span>}
+      {row.waiting&&<span className={styles.waiting}>Awaiting sync</span>}
     </div>
+    <div className={styles.metrics}>
+      <strong className={styles.rank} data-medal={row.medal} data-starred={row.kind==='starred'} title={medalTitle}>{rank}</strong>
+      {points?<strong>{text(row.points)}</strong>:<><strong>{row.solved}</strong><strong className={styles.penalty}>{row.penalty}</strong></>}
+    </div>
+    <div className={styles.problems}>{slots.map(({label,cell,first:anonymousFirst},index)=>{
+      const first=anonymousFirst||(label&&row.first?.includes(label));
+      const score=points?cell?.points:undefined;
+      const kind=cell?.solved?(first?'first':'accepted'):cell?.pending?'pending':(score??0)>0?'scored':cell?.tries?'wrong':'empty';
+      const attempts=(cell?.tries??0)+(cell?.pending??0);
+      const result={first:'First solve',accepted:'Accepted',pending:'Pending',scored:'Graded',wrong:'Incorrect',empty:label?'Untried':'Hidden'}[kind];
+      const detail=score!=null?`${score} points`:cell?.solveTime!=null?`${cell.solveTime} min`:'';
+      const description=[label||'Hidden problem',result,attempts?`${attempts} submissions`:'',detail].filter(Boolean).join(' · ');
+      return <span key={index} className={styles.cell} data-result={kind} data-anonymous={!label}
+        data-zone-start={!label&&!!board.problems[index-1]?.label||undefined} title={description} aria-label={description}>
+        {(kind!=='empty'||score!=null)&&<>
+          {attempts>0&&<span className={styles.attempts}>{attempts}</span>}
+          <strong>{score??(cell?.solveTime!=null?`${cell.solveTime}′`:cell?.solved?'✓':kind==='pending'?'?':'−')}</strong>
+          {first&&<span className={styles.star} aria-hidden="true">★</span>}
+        </>}
+      </span>;
+    })}</div>
   </article>;
 }
 
@@ -113,37 +115,38 @@ function ParticipantSearch({rows,selected,onChange}:{rows:VirtualRow[];selected:
   </div>;
 }
 
-function Standings({board,rows,pins,filtered}:{board:Board;rows:VirtualRow[];pins:VirtualRow[];filtered:boolean}) {
-  const frame=useRef<HTMLDivElement>(null),heading=useId();
-  const [scale,setScale]=useState(1);
-  const width=Math.max(460,225+board.problems.length*48);
+const Standings=memo(function Standings({board,rows,pins,filtered}:{board:Board;rows:VirtualRow[];pins:VirtualRow[];filtered:boolean}) {
+  const frame=useRef<HTMLDivElement>(null),columns=useRef<HTMLDivElement>(null),scroll=useRef<HTMLDivElement>(null),heading=useId();
   const points=['OI','IOI'].includes(board.scoringSystem);
   useLayoutEffect(()=>{
     const container=frame.current;
-    if (!container) return;
-    const navigation=container.closest('.room-view')?.querySelector('.room-tabs');
-    const measure=()=>{
-      setScale(Math.min(1,container.clientWidth/width));
-      container.style.setProperty('--board-sticky-top',`${navigation?.getBoundingClientRect().height??0}px`);
-    };
+    const navigation=container?.closest('.room-view')?.querySelector('.room-tabs');
+    if (!container||!navigation) return;
+    const measure=()=>container.style.setProperty('--board-sticky-top',`${navigation.getBoundingClientRect().height}px`);
     measure();
     const observer=new ResizeObserver(measure);
-    observer.observe(container);
-    if (navigation) observer.observe(navigation);
+    observer.observe(navigation);
     return ()=>observer.disconnect();
-  },[width]);
-  return <div ref={frame} className={styles.standings} style={{
-    '--problem-count':Math.max(board.problems.length,1), '--metric-columns':points?'58px 1fr':'58px 57px 1fr',
-    '--board-min-width':`${width}px`, '--board-scale':scale,
+  },[]);
+  function syncScroll(event:UIEvent<HTMLDivElement>,other:HTMLDivElement|null) {
+    if (other&&other.scrollLeft!==event.currentTarget.scrollLeft) other.scrollLeft=event.currentTarget.scrollLeft;
+  }
+  return <div ref={frame} className={styles.standings} data-points={points} style={{
+    '--problem-count':Math.max(board.problems.length,1),
   } as CSSProperties}>
-    <div className={styles.sticky}>
+    <div ref={columns} className={styles.sticky} role="region" aria-label="Standings columns" onScroll={event=>syncScroll(event,scroll.current)}>
       <div className={styles.header}>
         <div className={styles.metrics}><span>排名<small>Rank</small></span>{points?<span>总分<small>Score</small></span>:<><span>题数<small>Solved</small></span><span>罚时<small>Penalty</small></span></>}</div>
-        <div className={styles.problems}>{board.problems.map((problem,index)=><span key={index}><strong>{problem.label||'?'}</strong>
-          <small>{text(problem.accepted)}/{text(problem.submitted)}</small></span>)}</div>
+        <div className={styles.problems}>{board.problems.map((problem,index)=><span key={index}
+          data-zone-start={!problem.label&&!!board.problems[index-1]?.label||undefined}>
+          {problem.label?<><strong>{problem.label}</strong>
+            <small>{problem.accepted==null&&problem.submitted==null?'—':`${text(problem.accepted)}/${text(problem.submitted)}`}</small></>
+            :<EyeOff size={13} role="img" aria-label="Hidden problem" />}
+        </span>)}</div>
       </div>
     </div>
-    <div className={styles.board}>
+    <div ref={scroll} className={styles.boardScroll} role="region" aria-label="Standings rows" tabIndex={0}
+      onScroll={event=>syncScroll(event,columns.current)}><div className={styles.board}>
       {board.mine&&<BoardRow row={board.mine} board={board} pin="mine"/>}
       {!!pins.length&&<>
         <div className={styles.divider}><Pin size={14}/><strong>筛选置顶结果</strong><small>Pinned Filtered Rows</small><span/></div>
@@ -157,49 +160,95 @@ function Standings({board,rows,pins,filtered}:{board:Board;rows:VirtualRow[];pin
       </section>
       {board.originalAvailable&&<footer className={styles.summary} aria-label="Original problem statistics">
         {summaries.map(([key,label,en])=><div key={key} className={styles.summaryRow}>
-          <span>{label}<small>{en}</small></span><div className={styles.problems}>{board.problems.map((problem,index)=><span key={index}>
+          <span>{label}<small>{en}</small></span><div className={styles.problems}>{board.problems.map((problem,index)=><span key={index}
+            data-zone-start={!problem.label&&!!board.problems[index-1]?.label||undefined}>
             {problem[key]===null?'—':key==='first'||key==='last'?`${problem[key]}′`:problem[key]}
           </span>)}</div>
         </div>)}
       </footer>}
-    </div>
+    </div></div>
+  </div>;
+});
+
+function BoardClock({room,now}:{room:Room;now:number}) {
+  const start=Date.parse(room.startsAt),end=Date.parse(room.endsAt||'');
+  const duration=Math.floor(Number.isFinite(end)?(end-start)/1000:room.durationSeconds??0);
+  if (!Number.isFinite(start)||!Number.isFinite(duration)||duration<=0) return null;
+  const elapsed=Math.min(duration,Math.max(0,Math.floor((now-start)/1000)));
+  return <div className={styles.clock}>
+    <span><strong>{formatElapsed(elapsed)}</strong><small> / {formatElapsed(duration)}</small></span>
+    <progress value={elapsed} max={duration} aria-label="Elapsed contest time"/>
   </div>;
 }
 
-export function VirtualBoard({roomId}:{roomId:string}) {
-  const result=useResource<Board>(`/api/rooms/${encodeURIComponent(roomId)}/virtual-board`,5000);
+export function VirtualBoard({room,now}:{room:Room;now:number}) {
+  const result=useResource<Board>(`/api/rooms/${encodeURIComponent(room.id)}/virtual-board`,5000);
   const [selected,setSelected]=useState<string[]>([]),[category,setCategory]=useState('all');
   const board=result.data;
-  const all=board?.rows??[];
-  const rows=all.filter(row=>category==='all'||row.kind===category||category==='female'&&row.kind==='official'&&row.female);
-  const chosen=all.filter(row=>selected.includes(row.id));
-  const pins=rows.filter(row=>selected.includes(row.id)&&row.id!==board?.mine?.id);
+  const {all,rows,chosen,pins,hasFemaleTeams}=useMemo(()=>{
+    const all=board?.rows??[];
+    const rows=all.filter(row=>category==='all'||row.kind===category||category==='female'&&row.kind==='official'&&row.female);
+    const ids=new Set(selected);
+    const chosen=all.filter(row=>ids.has(row.id));
+    const pins=rows.filter(row=>ids.has(row.id)&&row.id!==board?.mine?.id);
+    const hasFemaleTeams=all.some(row=>row.female&&row.kind==='official');
+    return {all,rows,chosen,pins,hasFemaleTeams};
+  },[board,category,selected]);
+  const phase=roomPhase(room,now);
   return <section className={styles.panel} aria-label="Virtual Board">
-    <div className={styles.toolbar}>
-      <div className={styles.title}><h2>Virtual Board</h2>{board&&<span className={styles.format}>{board.scoringSystem}</span>}
-        {board?.frozen&&<span className={styles.freeze}><LockKeyhole size={12}/>Frozen</span>}</div>
-      <div className={styles.filters}>
-        <select aria-label="Participation category" value={category} onChange={event=>setCategory(event.target.value)}>
-          <option value="all">All Participants</option>
-          {Object.entries(categories).map(([key,label])=><option key={key} value={key}>{label}</option>)}
-          {all.some(row=>row.female&&row.kind==='official')&&<option value="female">Female Team</option>}
-        </select>
-        <ParticipantSearch rows={rows} selected={chosen} onChange={setSelected}/>
-        {board&&<span className={styles.count}>{rows.length} / {board.rows.length}</span>}
+    <header className={styles.contestHead}>
+      <div>
+        <h1>{room.name}</h1>
+        <div className={styles.meta}>
+          <span className={styles.format}>{board?.scoringSystem??room.scoringSystem}</span>
+          <strong className={styles.phase} data-phase={phase}>{roomPhaseLabel(phase)}</strong>
+          {board?.frozen&&<span className={styles.freeze}><LockKeyhole size={12}/>封榜</span>}
+          <span>开始 <time dateTime={room.startsAt}>{dateTime(room.startsAt).slice(0,16)}</time></span>
+          {room.endsAt&&<span>结束 <time dateTime={room.endsAt}>{dateTime(room.endsAt).slice(0,16)}</time></span>}
+          <span className={styles.timezone}>UTC+8</span>
+        </div>
       </div>
-      {board?.sourceUrl&&<a className={styles.source} href={board.sourceUrl} target="_blank" rel="noreferrer">Original scoreboard <ExternalLink size={13}/></a>}
+      <div className={styles.links}>
+        <a className={styles.source} href={room.contestUrl} target="_blank" rel="noreferrer">原比赛 <ExternalLink size={13}/></a>
+        {board?.sourceUrl&&<a className={styles.source} href={board.sourceUrl} target="_blank" rel="noreferrer">原赛榜单 <ExternalLink size={13}/></a>}
+      </div>
+    </header>
+    <div className={styles.toolbar}>
+      <h2 className={styles.title}>队伍排名<small>Team Rank</small></h2>
+      <BoardClock room={room} now={now}/>
+      <div className={styles.filters}>
+        <div className={styles.filter}>
+          <Filter size={14} aria-hidden="true"/>
+          <select aria-label="Participation category" value={category} onChange={event=>setCategory(event.target.value)}>
+            <option value="all">全部队伍</option>
+            {Object.entries(categories).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+            {hasFemaleTeams&&<option value="female">Female Team</option>}
+          </select>
+        </div>
+        <ParticipantSearch rows={rows} selected={chosen} onChange={setSelected}/>
+        {board&&<span className={styles.count}>{rows.length} / {all.length}</span>}
+      </div>
+      <div className={styles.actions}>
+        <button className={styles.iconButton} type="button" aria-label="刷新榜单" title="刷新榜单" onClick={()=>void result.reload()}><RefreshCw size={15}/></button>
+        {board&&<details className={styles.legendMenu}>
+          <summary className={styles.iconButton} aria-label="榜单图例" title="榜单图例"><Info size={16}/></summary>
+          <div className={styles.legend}>
+            <span className={styles.legendKey} data-result="accepted">通过</span>
+            <span className={styles.legendKey} data-result="first">★ 首答</span>
+            <span className={styles.legendKey} data-result="wrong">未通过</span>
+            <span className={styles.legendKey} data-result="pending">待评测 / 封榜</span>
+            {board.medalState&&<>
+              <span>{board.medalState==='provisional'?'暂列奖牌':'奖牌'}</span>
+              {Object.entries(medals).map(([medal,label])=><span className={styles.medalKey} data-medal={medal} key={medal}>{label}</span>)}
+            </>}
+          </div>
+        </details>}
+      </div>
     </div>
     <ErrorBox message={result.error} englishMessage="Unable to load the Virtual Board." onRetry={result.reload}/>
     {result.loading&&!board&&<Loading/>}
     {board&&<>
       {!board.originalAvailable&&<p className={styles.notice}>{board.sourceUrl?'The original scoreboard is currently unavailable for this room.':'Waiting for the original scoreboard to sync from the terminal.'}</p>}
-      <div className={styles.legend} aria-label="Scoreboard legend">
-        <span className={styles.firstKey}>★ First solve</span>
-        {board.medalState&&<>
-          <span>{board.medalState==='provisional'?'暂列奖牌':'奖牌'}</span>
-          {Object.entries(medals).map(([medal,label])=><span className={styles.medalKey} data-medal={medal} key={medal}>{label}</span>)}
-        </>}
-      </div>
       <Standings board={board} rows={rows} pins={pins} filtered={category!=='all'}/>
     </>}
   </section>;

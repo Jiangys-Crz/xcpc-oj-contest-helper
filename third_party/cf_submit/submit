@@ -104,7 +104,7 @@ def main():
     )
     parser.add_argument("-l", "--lang",
             action="store", default=None,
-            help="specify language, example: -l cpp11"
+            help="specify an offered compiler ID or name, e.g. -l 73"
     )
     parser.add_argument("-c", "--contest",
             action="store", default=None,

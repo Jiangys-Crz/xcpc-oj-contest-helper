@@ -22,13 +22,14 @@ def source_url(value: str) -> str:
         raise VPError('外榜链接格式无效。') from None
     path = parts.path.rstrip('/')
     host = parts.netloc.lower()
-    valid = (host == 'board.xcpcio.com'
-             and re.fullmatch(r'/(?:icpc|ccpc)/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_-]+', path)) or (
-        host == 'rank.iccpc.cn' and re.fullmatch(
-            r'/r/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', path))
+    if host == 'board.xcpcio.com':
+        from .rank_xcpcio import source
+        return source(value.strip())[0]
+    valid = host == 'rank.iccpc.cn' and re.fullmatch(
+        r'/r/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', path)
     if parts.scheme != 'https' or parts.query or parts.fragment or not valid:
         raise VPError('外榜链接应为 board.xcpcio.com 的 ICPC / CCPC 页面或 rank.iccpc.cn/r/赛事ID。')
-    return 'https://' + host + (path.lower() if host == 'rank.iccpc.cn' else path)
+    return 'https://' + host + path.lower()
 
 
 def attachment_path(path: Path) -> Path:
@@ -99,7 +100,8 @@ def _replay(payload: dict, contest: Contest) -> OriginalReplay:
         if rounding not in ('per_problem', 'total_seconds'):
             raise VPError('外榜罚时精度不受支持。')
         replay_contest.rules.penalty_rounding = rounding
-        return OriginalReplay(replay_contest, metadata['teams'], events, final)
+        return OriginalReplay(replay_contest, metadata['teams'], events, final,
+                              match_ids=metadata.get('source_format') == 'xcpcio')
     except (KeyError, TypeError, ValueError, AttributeError):
         raise VPError('外榜数据不完整或格式不受支持。') from None
 

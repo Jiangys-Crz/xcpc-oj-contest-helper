@@ -449,7 +449,13 @@ class QojContinuousSubmissionTests(unittest.TestCase):
     def test_actual_script_entry_explicit_yes_preserves_login_and_single_upload(self):
         self._run_script_confirmation(True)
 
-    def _run_script_confirmation(self, assume_yes):
+    def test_actual_script_entry_respects_explicit_compiler(self):
+        self._run_script_confirmation(True, requested='C++20')
+
+    def test_cpp_default_falls_back_to_an_offered_older_standard(self):
+        self.assertEqual(self.module.compiler_id({'C++17': 'C++17', 'C++20': 'C++20'}, Path('A.cpp'), None), 'C++20')
+
+    def _run_script_confirmation(self, assume_yes, requested=None):
         source = self.root/'A.cpp'; source.write_text('// 中文\nint main(){}', encoding='utf8')
         self.config.update(problem_ids={'A': '10'})
         (self.root/'contest.json').write_text(json.dumps(self.config))
@@ -458,26 +464,36 @@ class QojContinuousSubmissionTests(unittest.TestCase):
             def addpart(self, **kwargs): self.parts[kwargs['name']] = kwargs['data']
             def close(self): self.closed = True
         uploads = []
+        options = '<option>C++20</option>'
+        if not assume_yes or requested:
+            options += '<option>C++23</option>'
+        form = '<select name="answer_answer_language">' + options + '</select>'
+        if assume_yes:
+            form = "<script>$('#form-group-answer_answer').source_code_form_group('answer_answer', 'Source code', " + json.dumps(options) + ');</script>'
+        expected_language = requested or ('C++20' if assume_yes else 'C++23')
         def router(method, url, cookie, options):
             if method == 'GET' and url.endswith('/submissions'):
                 return response(url, cookies=[('sid', 'after-baseline', '.qoj.ac', '/')])
             if method == 'GET':
                 self.assertIn('sid=after-baseline', cookie)
-                return response(url, body='<input name="_token" value="fresh-token">', cookies=[('sid', 'after-form', '.qoj.ac', '/')])
+                return response(url, body='<input name="_token" value="fresh-token">' + form, cookies=[('sid', 'after-form', '.qoj.ac', '/')])
             self.assertEqual(cookie.count('sid='), 1); self.assertIn('sid=after-form', cookie)
             mime = options['multipart']; uploads.append(mime)
             self.assertEqual(mime.parts['_token'], b'fresh-token')
+            self.assertEqual(mime.parts['answer_answer_language'], expected_language.encode())
             self.assertEqual(mime.parts['answer_answer_editor'], source.read_bytes())
             return response(url, status=302, location='/submission/12345')
         backend = OfflineSession(router)
         script = Path(__file__).resolve().parents[1]/'third_party/qoj/submit'
+        argv = [str(script), str(source)] + (['-y'] if assume_yes else []) + (['-l', requested] if requested else [])
         with patch('vp_helper.http._requests.Session', return_value=backend), patch('curl_cffi.CurlMime', Mime), \
              patch('vp_helper.submit_context.submission_configuration', return_value=(self.root/'contest.json', self.config)), \
              patch('vp_helper.browser_login.refresh_submission_login') as refresh, \
-             patch('vp_helper.receipts.record_receipt') as receipt, patch('sys.argv', [str(script), str(source)]+(['-y'] if assume_yes else [])), \
+             patch('vp_helper.receipts.record_receipt') as receipt, patch('sys.argv', argv), \
              patch('builtins.input', return_value='y') as decision, patch('sys.stdout', io.StringIO()) as output:
             runpy.run_path(str(script), run_name='__main__')
         refresh.assert_called_once(); receipt.assert_called_once()
+        self.assertEqual(receipt.call_args.kwargs['language'], expected_language)
         self.assertEqual(len(uploads), 1); self.assertTrue(uploads[0].closed); self.assertTrue(backend.closed)
         if assume_yes:
             decision.assert_not_called();self.assertIn('y [-y]',output.getvalue())
