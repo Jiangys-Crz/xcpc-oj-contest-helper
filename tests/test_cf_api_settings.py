@@ -186,6 +186,7 @@ class CodeforcesAPISettingsTests(unittest.TestCase):
         web=Mock()
         web.get.return_value.json.return_value={'status':'OK','result':[]}
         with patch('vp_helper.gym.WebSession',return_value=web),patch('time.time',return_value=2000), \
+                patch('vp_helper.gym.platform_now',return_value=1000), \
                 patch('vp_helper.gym.secrets.token_hex',return_value='abcdef'):
             for key,secret in [('old-key','old-secret'),('new-key','new-secret')]:
                 if key=='new-key': self.configure()
@@ -195,6 +196,23 @@ class CodeforcesAPISettingsTests(unittest.TestCase):
                 self.assertEqual(params,expected)
                 self.assertNotIn('api_secret',params)
         self.assertNotIn('api_key',read_json(self.root/'state/vp/cf-api.json'))
+
+    def test_signed_status_retries_only_once_with_the_judge_clock_on_time_rejection(self):
+        client = Gym('https://codeforces.com/gym/123', dict(self.original))
+        client.web = Mock()
+        rejected = {'status': 'FAILED', 'comment': 'apiKey: Specified time is not within 5 minutes'}
+        success = {'status': 'OK', 'result': [{'id': 42, 'verdict': 'OK'}]}
+        response = client.web.get.return_value.json
+        with patch('time.time', return_value=2000), patch('vp_helper.gym.platform_now', return_value=3000):
+            response.side_effect = [rejected, success]
+            self.assertEqual(client.api('contest.status', contestId=123), success['result'])
+            self.assertEqual([call.kwargs['params']['time'] for call in client.web.get.call_args_list], ['2000', '3000'])
+            client.web.get.reset_mock()
+            response.side_effect = [rejected, rejected]
+            with self.assertRaisesRegex(VPError, 'Specified time') as error:
+                client.api('contest.status', contestId=123)
+            self.assertNotIn('xcpc api cf', str(error.exception))
+            self.assertEqual(client.web.get.call_count, 2)
 
     def test_invalid_api_response_redacts_secrets_and_gives_reset_command(self):
         write_json(self.path,{'gym':self.original})
@@ -206,6 +224,7 @@ class CodeforcesAPISettingsTests(unittest.TestCase):
         self.assertIn('xcpc api cf',str(error.exception))
         for value in ('old-key','old-secret','sid=synthetic'):
             self.assertNotIn(value,str(error.exception))
+        client.web.get.assert_called_once()
 
     def test_practice_checks_status_instead_of_illegal_filtered_public_standings(self):
         client=Mock(platform='cf',handle='tester',id='123',url='https://codeforces.com/contest/123')

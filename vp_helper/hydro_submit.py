@@ -100,7 +100,12 @@ def submit(source: Path, problem: str | None = None, language: str | None = None
     if not isinstance(options, dict) or not options:
         raise VPError("CWNUOJ did not offer any submission languages for this participation.")
     page = api.web.soup(url, params=query)
-    if identity_from_html(str(page))["uid"] != config["uid"]:
+    # Alternate Hydro themes (including DOMjudge UI) omit UserContext from
+    # submission pages. Verify the same session on Hydro's home page instead;
+    # a present but invalid context must still fail validation.
+    identity = (identity_from_html(str(page)) if re.search(r"\bwindow\.UserContext\s*=", str(page))
+                else api.identity())
+    if identity["uid"] != config["uid"]:
         raise VPError("CWNUOJ returned a submission form for another account.")
     code_field = page.select_one('textarea[name="code"]')
     form = code_field.find_parent("form") if code_field else None

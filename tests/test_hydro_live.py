@@ -368,6 +368,28 @@ class SubmitTests(IsolatedState):
         self.stack.enter_context(patch("vp_helper.hydro_submit.refresh_submission_login"))
         self.stack.enter_context(patch("vp_helper.hydro_submit.submission_configuration", return_value=(self.root / "contest.json", self.config)))
 
+    def test_alternate_theme_without_context_rechecks_same_session_before_post(self):
+        self.api.web.soup.return_value = BeautifulSoup(self.form, "html.parser")
+        with patch('sys.stdout', io.StringIO()):
+            self.assertEqual(hydro_submit.submit(self.source), RID)
+        self.assertEqual(self.api.identity.call_count, 2)
+        self.api.web.session.post.assert_called_once()
+
+    def test_alternate_theme_rejects_changed_account_without_post(self):
+        self.api.web.soup.return_value = BeautifulSoup(self.form, "html.parser")
+        self.api.identity.side_effect = [{"uid": 42}, {"uid": 99}]
+        with self.assertRaisesRegex(VPError, "another account"):
+            hydro_submit.submit(self.source)
+        self.api.web.session.post.assert_not_called()
+
+    def test_malformed_present_context_is_not_treated_as_an_alternate_theme(self):
+        self.api.web.soup.return_value = BeautifulSoup(
+            '<script>window.UserContext = invalid;</script>' + self.form, "html.parser")
+        with self.assertRaisesRegex(VPError, "login expired"):
+            hydro_submit.submit(self.source)
+        self.api.identity.assert_called_once()
+        self.api.web.session.post.assert_not_called()
+
     def test_continuous_submissions_refresh_form_and_honor_get_and_post_cookie_rotations(self):
         from test_judge_sessions import OfflineSession, response
         from vp_helper.http import WebSession

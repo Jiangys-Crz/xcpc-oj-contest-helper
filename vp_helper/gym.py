@@ -56,14 +56,29 @@ class Gym:
         refresh_api_credentials(self.account, self.platform)
         if not self.account.get("api_key") or not self.account.get("api_secret"):
             raise VPError("请先运行 xcpc api cf 设置 Codeforces API key 和 secret。")
-        p = signed_parameters(method, params, self.account["api_key"], self.account["api_secret"], at=int(platform_now(self.url)))
+        # Authentication needs current Unix time. The contest timer's cached
+        # monotonic anchor can lag behind the server after the machine sleeps.
+        at = int(time.time())
+        key, secret = self.account["api_key"], self.account["api_secret"]
+        clock_error = "specified time is not within 5 minutes"
         try:
             # Use the same cross-process rate gate as anonymous standings.
             from .codeforces_live import public_api
-            return public_api(self.web, method, **p)
+            try:
+                return public_api(self.web, method, **signed_parameters(method, params, key, secret, at=at))
+            except VPError as exc:
+                if clock_error not in str(exc).casefold():
+                    raise
+                calibrated = int(platform_now(self.url))
+                if abs(calibrated - at) < 60:
+                    raise
+                return public_api(self.web, method, **signed_parameters(method, params, key, secret, at=calibrated))
         except VPError as exc:
             comment = str(exc)
-            credentials_error = any(word in comment.casefold() for word in ("apikey", "api key", "api_key", "apisig", "signature", "secret"))
+            lower = comment.casefold()
+            credentials_error = clock_error not in lower and any(
+                word in lower for word in ("apikey", "api key", "api_key", "apisig", "signature", "secret")
+            )
             for field in ("api_key", "api_secret", "cookie"):
                 value = self.account.get(field)
                 if value:
