@@ -150,3 +150,36 @@ test('XCPCIO matches reordered and width/case variant labels by identity',()=>{
     assert.equal(buildVirtualBoard(room,[invalid],'vp',source,null,now).originalAvailable,false);
   }
 });
+
+test('concurrent viewers share archive work while submissions, freeze boundaries and archive refresh stay current',async()=>{
+  const ccpc={...room,id:'shared-projection-test',scoring_system:'CCPC'};
+  let replays=0;
+  const source={metadata:archive.metadata,get events(){replays++;return archive.events;}};
+  const histories=['first','second'].map(id=>({id,participant_key:id,participant_name:id,participant_members_json:'[]',
+    started_at:starts_at,problems_json:'["A","B","C"]',submissions_json:'[]'}));
+  const view=(time:number,viewer='first')=>buildVirtualBoard(ccpc,histories,viewer,source,null,start+time);
+  const [first,second]=await Promise.all([
+    Promise.resolve().then(()=>view(479998)),Promise.resolve().then(()=>view(479999,'second')),
+  ]);
+  assert.equal(replays,1);
+  assert.equal(first.mine?.id,'first');
+  assert.equal(second.mine?.id,'second');
+  assert.equal(second.rowProblemOrder,true);
+  const frozen=view(480000);
+  assert.equal(replays,2);
+  assert.equal(frozen.frozen,true);
+  assert.equal(frozen.rowProblemOrder,false);
+  assert.equal(view(499999).rows.find(row=>row.id==='original:1')?.cells.C.pending,0);
+  assert.equal(replays,2);
+  histories[0].submissions_json=JSON.stringify([{id:'fresh',problem:'A',submittedAt:new Date(start+400000).toISOString(),verdict:'CORRECT'}]);
+  assert.equal(view(499999).mine?.cells.A.solved,true);
+  assert.equal(view(499999,'second').mine?.cells.A.solved,false);
+  assert.equal(replays,2);
+  assert.equal(view(500000).rows.find(row=>row.id==='original:1')?.cells.C.pending,1);
+  assert.equal(replays,3);
+  assert.equal(view(600000).rows.find(row=>row.id==='original:1')?.cells.C.solved,true);
+  assert.equal(replays,4);
+  const refreshed={metadata:source.metadata,events:archive.events.filter(event=>event.id!=='52')};
+  assert.equal(buildVirtualBoard(ccpc,histories,'first',refreshed,null,start+600000).rows.find(row=>row.id==='original:1')?.cells.C.solved,false);
+  assert.equal(buildVirtualBoard({...ccpc,freeze_minutes:0},histories,'first',source,null,start+500000).rows.find(row=>row.id==='original:1')?.solved,2);
+});

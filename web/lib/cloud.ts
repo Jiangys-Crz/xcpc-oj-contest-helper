@@ -1,6 +1,6 @@
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { Store, type Row } from './db';
 import { roomTiming, publicScore, historyRank, pointScoring } from './scoreboard';
 import {buildVirtualBoard,loadRoomArchive,normalizeRoomSnapshot,roomBoardSource} from './virtual-board';
@@ -11,6 +11,7 @@ const fail = (status: number, message: string): never => { throw new ApiError(st
 const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
+const roomRulesColumns = 'rules.duration_seconds,rules.freeze_minutes,rules.scoring_system,rules.external_rank_url';
 function text(value: unknown, field: string, max = 120, optional = false): string {
   if (optional && (value === undefined || value === null)) return '';
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max) return fail(400, `${field}不能为空且不能超过${max}个字符`);
@@ -64,23 +65,45 @@ export function contestUrl(raw: unknown, roomsOnly = false): string {
   return `https://${host}${url.pathname.replace(/\/$/,'')}`;
 }
 function passwordHash(password: string) { const salt = randomBytes(16).toString('hex'); return `${salt}:${scryptSync(password,salt,64).toString('hex')}`; }
-function passwordMatches(password: string, stored?: string) {
+async function passwordMatches(password: string, stored?: string) {
   if (!stored || password.length > 1024) return false;
   const [salt, value] = stored.split(':');
-  if (!salt || !value || value.length !== 128) return false;
-  return timingSafeEqual(scryptSync(password,salt,64), Buffer.from(value,'hex'));
+  if (!salt || !value || !/^[a-f0-9]{128}$/i.test(value)) return false;
+  const derived=await new Promise<Buffer>((resolve,reject)=>{
+    scrypt(password,salt,64,(error,key)=>error?reject(error):resolve(key));
+  });
+  return timingSafeEqual(derived, Buffer.from(value,'hex'));
 }
 
-function latestRelease() {
+type TerminalRelease = {version:string;revision:string;sha256:string;sourceUrl:string};
+let cachedRelease: {path:string;identity:string;value:TerminalRelease}|undefined;
+let pendingRelease: {path:string;value:Promise<TerminalRelease>}|undefined;
+
+async function readRelease(path:string):Promise<TerminalRelease> {
   try {
-    if(!process.env.VP_RELEASE_MANIFEST)return fail(503,'终端更新尚未发布');
-    const value=JSON.parse(readFileSync(process.env.VP_RELEASE_MANIFEST,'utf8'));
+    const file=await stat(path,{bigint:true});
+    const identity=`${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+    if(cachedRelease?.path===path && cachedRelease.identity===identity)return cachedRelease.value;
+    const value=JSON.parse(await readFile(path,'utf8'));
     if(typeof value.version!=='string' || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)
       || typeof value.revision!=='string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value.revision)
       || typeof value.sha256!=='string' || !/^[0-9a-f]{64}$/.test(value.sha256)
       || value.sourceUrl!==`https://vp.cwnupaa.com/downloads/terminal/${value.revision}.tar.gz`)return fail(503,'终端更新清单暂不可用');
-    return {version:value.version,revision:value.revision,sha256:value.sha256,sourceUrl:value.sourceUrl};
+    const release={version:value.version,revision:value.revision,sha256:value.sha256,sourceUrl:value.sourceUrl};
+    cachedRelease={path,identity,value:release};
+    return release;
   } catch(error) {if(error instanceof ApiError)throw error;return fail(503,'终端更新清单暂不可用');}
+}
+
+async function latestRelease():Promise<TerminalRelease> {
+  const path=process.env.VP_RELEASE_MANIFEST;
+  if(!path)return fail(503,'终端更新尚未发布');
+  if(pendingRelease?.path===path)return pendingRelease.value;
+  const value=readRelease(path).finally(()=>{
+    if(pendingRelease?.value===value)pendingRelease=undefined;
+  });
+  pendingRelease={path,value};
+  return value;
 }
 
 export type User = {id:string;externalId?:string|null;useraccount:string;username:string;realname:string;numberid:string;email:string;role:string};
@@ -108,6 +131,7 @@ export class CloudService {
   readonly externalFetch: typeof fetch;
   private attempts = new Map<string,{at:number,count:number}>();
   private apiAttempts = new Map<string,{at:number,count:number}>();
+  private pendingAdminLogins = 0;
   constructor(options: CloudOptions = {}) {
     this.store = new Store(options.path || resolve(process.env.VP_DATA_DIR || './data','vp.sqlite'));
     this.publicUrl = options.publicUrl || process.env.VP_PUBLIC_URL || 'http://127.0.0.1:3100';
@@ -220,9 +244,9 @@ export class CloudService {
     if(authorization && !bearer)return fail(401,'登录令牌无效');
     const token = bearer || request.headers.get('cookie')?.match(/(?:^|;\s*)xcpc_session=([A-Za-z0-9_-]{40,100})(?:;|$)/)?.[1];
     if (!token) return fail(401,'请先登录');
-    const session = this.store.one('SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?',hash(token),now());
-    if (!session) return fail(401,'登录已过期，请重新登录');
-    return {user:this.user(session.user_id),token};
+    const user = this.store.one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?',hash(token),now());
+    if (!user) return fail(401,'登录已过期，请重新登录');
+    return {user:profile(user,true),token};
   }
   private session(user:User) {
     const token=randomBytes(32).toString('base64url'), expiresAt=new Date(Date.now()+30*864e5).toISOString();
@@ -244,8 +268,13 @@ export class CloudService {
     this.limited(request,account);
     if(admin) {
       const row=this.store.one("SELECT * FROM users WHERE useraccount=? AND role='admin'",account);
-      if(!row || !passwordMatches(password,row.password_hash)) return fail(401,'管理员账号或密码不正确');
-      return this.session(profile(row,true));
+      if(!row) return fail(401,'管理员账号或密码不正确');
+      if(this.pendingAdminLogins>=4)return fail(429,'管理员登录请求过多，请一分钟后再试');
+      this.pendingAdminLogins++;
+      try {
+        if(!await passwordMatches(password,row.password_hash))return fail(401,'管理员账号或密码不正确');
+        return this.session(profile(row,true));
+      } finally {this.pendingAdminLogins--;}
     }
     const appKey=this.setting('externalAppKey');
     if(!appKey) return fail(503,'管理员尚未配置协会登录 appKey');
@@ -292,8 +321,7 @@ export class CloudService {
     if(body.roomStartsAt!==undefined && iso(body.roomStartsAt,'房间开始时间')!==room.starts_at)return fail(409,'VP 房间开始时间已改变，请重新运行房间 VP 命令');
     if(body.roomExternalRankUrl!==undefined && externalRankUrl(body.roomExternalRankUrl,room.scoring_system||'ICPC')!==(room.external_rank_url??null))return fail(409,'VP 房间外榜已改变，请重新运行房间 VP 命令');
   }
-  private participantIdentity(row:Row):ParticipantIdentity {
-    const members:User[]=JSON.parse(row.members_json);
+  private participantIdentity(row:Row,members:User[]=JSON.parse(row.members_json)):ParticipantIdentity {
     if(row.type!=='team')return members[0]?userIdentity(members[0]):{participantTitle:row.label,participantSubtitle:''};
     const names=members.map(member=>member.realname||member.username||member.useraccount).join('、');
     const suffix='-'+names;
@@ -305,11 +333,18 @@ export class CloudService {
     if(row.participant_title)return {participantTitle:row.participant_title,participantSubtitle:row.participant_subtitle||''};
     return legacyIdentity(row.participant_label,this.user(row.owner_id));
   }
-  private participantView(row:Row) { return {id:row.id,type:row.type,userId:row.user_id,teamId:row.team_id,captainId:row.captain_id,label:row.label,...this.participantIdentity(row),members:JSON.parse(row.members_json)}; }
-  private room(roomId:string):Row { const row=this.store.one('SELECT r.*,rules.duration_seconds,rules.freeze_minutes,rules.scoring_system,rules.external_rank_url FROM rooms r LEFT JOIN room_rules rules ON rules.room_id=r.id WHERE r.id=?',roomId);if(!row)return fail(404,'VP 房间不存在');return row; }
+  private participantView(row:Row) {
+    const members:User[]=JSON.parse(row.members_json);
+    return {id:row.id,type:row.type,userId:row.user_id,teamId:row.team_id,captainId:row.captain_id,label:row.label,...this.participantIdentity(row,members),members};
+  }
+  private room(roomId:string):Row { const row=this.store.one(`SELECT r.*,${roomRulesColumns} FROM rooms r LEFT JOIN room_rules rules ON rules.room_id=r.id WHERE r.id=?`,roomId);if(!row)return fail(404,'VP 房间不存在');return row; }
   private visibleRoom(roomId:string,user:User):Row {const room=this.room(roomId);if(room.creator_id!==user.id && !this.participant(roomId,user.id))return fail(403,'你尚未接受此 VP 房间的邀请');return room;}
   private manager(roomId:string,user:User):Row {const room=this.room(roomId);if(room.creator_id!==user.id)return fail(403,'只有创建者可以管理 VP 房间');return room;}
-  private roomView(room:Row,user:User) {const p=this.participant(room.id,user.id),rules=this.store.one('SELECT duration_seconds,freeze_minutes,scoring_system,external_rank_url FROM room_rules WHERE room_id=?',room.id);return {id:room.id,name:room.name,contestUrl:room.contest_url,startsAt:room.starts_at,...roomTiming({...room,...rules}),scoringSystem:rules?.scoring_system||'ICPC',externalRankUrl:rules?.external_rank_url??null,createdBy:room.creator_id,createdAt:room.created_at,canManage:room.creator_id===user.id,participants:this.store.all('SELECT p.* FROM participants p WHERE room_id=? AND NOT EXISTS(SELECT 1 FROM participant_departures d WHERE d.participant_id=p.id) ORDER BY created_at',room.id).map(p=>this.participantView(p)),participation:p?this.participantView(p):null,serverNow:now()};}
+  private roomView(room:Row,user:User,roster?:{participants:ReturnType<CloudService['participantView']>[];viewerParticipantId?:string},at=Date.now()) {
+    const participants=roster?.participants??this.store.all('SELECT p.* FROM participants p WHERE room_id=? AND NOT EXISTS(SELECT 1 FROM participant_departures d WHERE d.participant_id=p.id) ORDER BY created_at,id',room.id).map(p=>this.participantView(p));
+    const viewerParticipantId=roster?roster.viewerParticipantId:this.participant(room.id,user.id)?.id;
+    return {id:room.id,name:room.name,contestUrl:room.contest_url,startsAt:room.starts_at,...roomTiming(room,at),scoringSystem:room.scoring_system||'ICPC',externalRankUrl:room.external_rank_url??null,createdBy:room.creator_id,createdAt:room.created_at,canManage:room.creator_id===user.id,participants,participation:participants.find(p=>p.id===viewerParticipantId)??null,serverNow:new Date(at).toISOString()};
+  }
   private withdrawRoom(roomId:string,user:User,body:Row,participantId?:string) {
     return this.store.transaction(()=>{
       const room=participantId?this.manager(roomId,user):this.room(roomId);
@@ -405,7 +440,11 @@ export class CloudService {
   }
   private statisticsView(room:Row,histories:Row[],problems:string[],at=Date.now()) {
     const timing=roomTiming(room,at),cutoff=timing.frozen && timing.freezeAt?Date.parse(timing.freezeAt):at;
-    const reference=histories.filter(h=>h.statistics_json && h.statistics_at && Date.parse(h.statistics_at)<=cutoff && (h.mode!=='vp' || h.statistics_source==='original')).sort((a,b)=>b.statistics_at.localeCompare(a.statistics_at))[0];
+    let reference:Row|undefined;
+    for(const h of histories) {
+      if(h.statistics_json && h.statistics_at && Date.parse(h.statistics_at)<=cutoff &&
+         (h.mode!=='vp' || h.statistics_source==='original') && (!reference || h.statistics_at>reference.statistics_at))reference=h;
+    }
     const stats=reference?JSON.parse(reference.statistics_json):null;
     const allRevealed=room.scoring_system!=='CCPC' || timing.frozen || at>=Date.parse(timing.endsAt);
     const revealed=new Set<string>(allRevealed?problems:reference?JSON.parse(reference.revealed_problems_json||'[]'):[]);
@@ -413,40 +452,50 @@ export class CloudService {
     const publicProblemStatistics=problems.map(problem=>({label:revealed.has(problem)?problem:null,submitted:stats?.submitted?.[problem]??null,attempted:stats?.attempted?.[problem]??null,accepted:stats?.accepted?.[problem]??null})).sort((a,b)=>a.label && b.label?a.label.localeCompare(b.label,'en',{numeric:true}):a.label?-1:b.label?1:(b.accepted??-1)-(a.accepted??-1)||(b.attempted??-1)-(a.attempted??-1)||(b.submitted??-1)-(a.submitted??-1));
     return {publicProblemStatistics,statisticsAt:reference?.statistics_at??null,statisticsSource:reference?.statistics_source||'unavailable'};
   }
-  private historyPrize(row:Row) {
+  private historyPrize(row:Row,room?:Row,at=Date.now()) {
     if(row.mode==='bt' || !row.external_rank_url)return {prize:null,prizeSource:'unavailable'};
-    const ended=['complete','archived'].includes(row.status) && this.restoreEnded(row);
-    if(row.mode==='bt' || !ended || !row.external_rank_url)return {prize:null,prizeSource:'unavailable'};
+    const ended=['complete','archived'].includes(row.status) && this.restoreEnded(row,room,at);
+    if(!ended)return {prize:null,prizeSource:'unavailable'};
     const valid=row.rank_source==='original' && row.prize_source==='original' && ['Gold','Silver','Bronze','None'].includes(row.prize);
     return {prize:valid?row.prize:'Unknown',prizeSource:valid?'original':'unavailable'};
   }
-  private historyView(row:Row, details=false, viewer?:User, publicBoard=false) {
-    const participantType=row.participant_id?this.store.one('SELECT type FROM participants WHERE id=?',row.participant_id)?.type||'individual':'individual';
-    const room=row.room_id?this.store.one('SELECT r.*,rules.duration_seconds,rules.freeze_minutes,rules.scoring_system,rules.external_rank_url FROM rooms r LEFT JOIN room_rules rules ON rules.room_id=r.id WHERE r.id=?',row.room_id):undefined,timing=room?roomTiming(room):undefined;
-    const frozen=Boolean(timing?.frozen && (publicBoard || (viewer && !this.historyVisible(row,viewer))));
-    const at=Date.now(), submissions:Row[]=JSON.parse(row.submissions_json);
-    const hidePractice=Boolean(publicBoard && timing && at<Date.parse(timing.endsAt));
-    const filtered=room && (frozen || submissions.some(s=>Date.parse(s.submittedAt)>at || (hidePractice && s.practice)))?publicScore(row,room,at,frozen,hidePractice):undefined;
+  private historyScore(row:Row,room:Row|undefined,at:number,frozen:boolean,hidePractice=false,details=false,problems:string[]=JSON.parse(row.problems_json)) {
     const rules=JSON.parse(row.rules_json||'{}');
+    const submissions:Row[]=room || details?JSON.parse(row.submissions_json):[];
+    const filtered=room && (frozen || submissions.some(s=>Date.parse(s.submittedAt)>at || (hidePractice && s.practice)))
+      ?publicScore(row,room,at,frozen,hidePractice,{rules,problems,submissions,includeSubmissions:details}):undefined;
     if(frozen && rules.score_policy!=='subtasks' && filtered?.points!==undefined && row.freeze_points!==null && row.freeze_points!==undefined && row.freeze_event_points!==null && row.freeze_event_points!==undefined)filtered.points+=row.freeze_points-row.freeze_event_points;
     else if(frozen && filtered && (filtered.points===undefined || row.freeze_event_points===null) && row.freeze_points!==null && row.freeze_points!==undefined)filtered.points=row.freeze_points;
-    const value={id:row.id,...this.historyPrize(row),participantType,...this.historyIdentity(row),contestName:room?.name||row.contest_name,contestUrl:row.contest_url,externalRankUrl:row.external_rank_url??room?.external_rank_url??null,platform:row.platform,mode:row.mode,rank:historyRank(row,room,frozen),rankSource:row.mode==='bt'?'unavailable':frozen?(row.freeze_rank_source==='original'?'original':'unavailable'):row.rank_source||'legacy',solved:filtered?.solved??row.solved,penalty:row.mode==='bt'?0:filtered?.penalty??row.penalty,points:row.mode==='bt'?null:filtered?filtered.points??null:row.points??null,scoring:rules.scoring||'ICPC',problems:JSON.parse(row.problems_json),cells:filtered?.cells??JSON.parse(row.cells_json),startedAt:row.mode==='bt'?null:row.started_at,endedAt:row.mode==='bt'?null:row.ended_at,participantLabel:row.participant_label,roomId:row.room_id,status:row.status,createdAt:row.created_at,updatedAt:row.updated_at,rules,...(timing?{...timing,freezeActive:timing.frozen,frozen}: {frozen:false})};
-    const statistics=row.mode!=='bt' || row.statistics_json?this.statisticsView(room||{starts_at:row.started_at||now(),duration_seconds:rules.duration,freeze_minutes:rules.freeze_minutes,scoring_system:rules.contest_format},[row],JSON.parse(row.problems_json),at):{};
-    return details?{...value,...statistics,submissions:(filtered?.submissions??submissions.filter(s=>Date.parse(s.submittedAt)<=at)).map(s=>({...s,language:submissionLanguage(s.language)}))}:value;
+    return {rules,submissions:details?(filtered?.submissions??submissions.filter(s=>Date.parse(s.submittedAt)<=at)):[],
+      score:{rank:historyRank(row,room,frozen),rankSource:row.mode==='bt'?'unavailable':frozen?(row.freeze_rank_source==='original'?'original':'unavailable'):row.rank_source||'legacy',
+        solved:filtered?.solved??row.solved,penalty:row.mode==='bt'?0:filtered?.penalty??row.penalty,
+        points:row.mode==='bt'?null:filtered?filtered.points??null:row.points??null,scoring:rules.scoring||'ICPC',cells:filtered?.cells??JSON.parse(row.cells_json)}};
   }
-  private restoreEnded(row:Row):boolean {
+  private historyView(row:Row,details=false,viewer?:User) {
+    const participantType=row.participant_id?this.store.one('SELECT type FROM participants WHERE id=?',row.participant_id)?.type||'individual':'individual';
+    const room=row.room_id?this.store.one(`SELECT r.*,${roomRulesColumns} FROM rooms r LEFT JOIN room_rules rules ON rules.room_id=r.id WHERE r.id=?`,row.room_id):undefined;
+    const at=Date.now(),timing=room?roomTiming(room,at):undefined;
+    const frozen=Boolean(timing?.frozen && viewer && !this.historyVisible(row,viewer));
+    const problems:string[]=JSON.parse(row.problems_json);
+    const {rules,score,submissions}=this.historyScore(row,room,at,frozen,false,details,problems);
+    const value={id:row.id,...this.historyPrize(row,room,at),participantType,...this.historyIdentity(row),contestName:room?.name||row.contest_name,contestUrl:row.contest_url,externalRankUrl:row.external_rank_url??room?.external_rank_url??null,platform:row.platform,mode:row.mode,...score,problems,startedAt:row.mode==='bt'?null:row.started_at,endedAt:row.mode==='bt'?null:row.ended_at,participantLabel:row.participant_label,roomId:row.room_id,status:row.status,createdAt:row.created_at,updatedAt:row.updated_at,rules,...(timing?{...timing,freezeActive:timing.frozen,frozen}: {frozen:false})};
+    if(!details)return value;
+    const statistics=row.mode!=='bt' || row.statistics_json?this.statisticsView(room||{starts_at:row.started_at||new Date(at).toISOString(),duration_seconds:rules.duration,freeze_minutes:rules.freeze_minutes,scoring_system:rules.contest_format},[row],problems,at):{};
+    return {...value,...statistics,submissions:submissions.map(s=>({...s,language:submissionLanguage(s.language)}))};
+  }
+  private restoreEnded(row:Row,room?:Row,at=Date.now()):boolean {
     if(['failed','cancelled','scheduled'].includes(row.status))return false;
     if(row.mode==='bt')return true;
     if(row.room_id) {
-      const room=this.room(row.room_id);
+      room??=this.room(row.room_id);
       // Never authorize a teammate from a guessed/default duration or a
       // client's early "complete" flag while the shared room is still live.
-      return room.duration_seconds>0 && Date.now()>=Date.parse(roomTiming(room).endsAt);
+      return room.duration_seconds>0 && at>=Date.parse(roomTiming(room,at).endsAt);
     }
     const rules=JSON.parse(row.rules_json||'{}'),start=Date.parse(row.started_at);
     const natural=Number.isFinite(start)&&rules.duration>0?start+rules.duration*1000:Infinity;
     const manual=row.status==='archived'&&row.ended_at?Date.parse(row.ended_at):Infinity;
-    return Date.now()>=Math.min(natural,manual);
+    return at>=Math.min(natural,manual);
   }
   private restoreView(row:Row,user:User) {
     if(row.owner_id!==user.id && (!row.participant_id || !this.snapshotMember(row.participant_id,user.id)))return fail(404,'比赛记录不存在或无权恢复');
@@ -641,7 +690,7 @@ export class CloudService {
         const board=normalizeRoomSnapshot(body.roomBoard,data.problems,room,Date.now());
         if(board)this.store.run('INSERT INTO room_board_snapshots VALUES(?,?,?) ON CONFLICT(room_id) DO UPDATE SET elapsed=excluded.elapsed,snapshot_json=excluded.snapshot_json WHERE excluded.elapsed>=room_board_snapshots.elapsed',room.id,board.elapsed,JSON.stringify(board));
       }
-      const ended=['complete','archived'].includes(latest.status) && this.restoreEnded(latest);
+      const ended=['complete','archived'].includes(latest.status) && this.restoreEnded(latest,room);
       const keepPrize=Boolean(old && sameRankBoard && (data.prize===undefined || preserveRank && old.prize_source==='original'));
       const validPrize=ended && externalSource && rankSource==='original' && data.prizeSource==='original'
         && ['Gold','Silver','Bronze','None'].includes(data.prize) && String(data.rank).replace(/^=/,'')===String(rank).replace(/^=/,'');
@@ -658,7 +707,8 @@ export class CloudService {
       if(room && (!freezeAt || Date.now()<Date.parse(freezeAt))) {
         if(rankSource==='original' && /^=?[1-9][0-9]*$/.test(rank))this.store.run('UPDATE histories SET freeze_rank=?,freeze_rank_at=?,freeze_rank_source=? WHERE id=?',rank,now(),'original',hid);
         if(pointScoring(rules) && data.points!==null) {
-          const projection=publicScore(this.store.one('SELECT * FROM histories WHERE id=?',hid)!,room,Date.now(),false,true);
+          const projection=publicScore({started_at:startedAt,mode},room,Date.now(),false,true,
+            {rules,problems:data.problems,submissions,includeSubmissions:false});
           this.store.run('UPDATE histories SET freeze_points=?,freeze_event_points=?,freeze_cells_json=? WHERE id=?',data.points,projection.points??null,JSON.stringify(data.cells),hid);
         }
       }
@@ -669,7 +719,7 @@ export class CloudService {
   async dispatch(request:Request, segments:string[], body:Row={}):Promise<{data:unknown;session?:{token:string;expiresAt:string};clearCookie?:boolean}> {
     const method=request.method, path=segments.join('/');
     if(path==='health' && method==='GET')return {data:{status:'ok'}};
-    if(path==='client/releases/latest' && method==='GET')return {data:latestRelease()};
+    if(path==='client/releases/latest' && method==='GET')return {data:await latestRelease()};
     if((path==='auth/login'||path==='auth/admin-login') && method==='POST') {const data=await this.login(request,body,path.endsWith('admin-login'));return {data,session:data};}
     if(segments[0]==='external')return {data:this.externalApi(request,segments)};
     const {user,token}=this.auth(request);
@@ -716,7 +766,9 @@ export class CloudService {
     if(path==='notifications' && method==='GET')return {data:this.store.all('SELECT * FROM notifications WHERE recipient_id=? ORDER BY created_at DESC LIMIT 300',user.id).map(n=>this.notificationView(n))};
     if(segments[0]==='notifications' && segments.length===3 && segments[2]==='respond' && method==='POST')return {data:this.respond(segments[1],user,body)};
     if(path==='rooms') {
-      if(method==='GET')return {data:this.store.all('SELECT DISTINCT r.* FROM rooms r LEFT JOIN participant_members m ON m.room_id=r.id WHERE r.creator_id=? OR m.user_id=? ORDER BY r.created_at DESC,r.id DESC',user.id,user.id).map(r=>this.roomView(r,user))};
+      if(method==='GET')return {data:this.store.all(`SELECT r.*,${roomRulesColumns} FROM rooms r LEFT JOIN room_rules rules ON rules.room_id=r.id
+        WHERE r.id IN (SELECT id FROM rooms WHERE creator_id=? UNION SELECT room_id FROM participant_members WHERE user_id=?)
+        ORDER BY r.created_at DESC,r.id DESC`,user.id,user.id).map(r=>this.roomView(r,user))};
       if(method==='POST') {const name=text(body.name,'VP名称',200),url=contestUrl(body.contestUrl,true),startsAt=iso(body.startsAt,'开始时间'),freeze=freezeMinutes(body.freezeMinutes),system=scoringSystem(body.scoringSystem,url),rankUrl=externalRankUrl(body.externalRankUrl,system);if(Date.parse(startsAt)<=Date.now())return fail(400,'开始时间必须晚于当前时间');const rid=id();this.store.transaction(()=>{this.store.run('INSERT INTO rooms(id,name,contest_url,starts_at,creator_id,created_at) VALUES(?,?,?,?,?,?)',rid,name,url,startsAt,user.id,now());this.store.run('INSERT INTO room_rules(room_id,duration_seconds,freeze_minutes,scoring_system,external_rank_url) VALUES(?,?,?,?,?)',rid,0,freeze,system,rankUrl);this.audit(user,'room.create',rid);});return {data:this.roomView(this.room(rid),user)};}
     }
     if(segments[0]==='rooms' && segments.length>=2) {
@@ -746,25 +798,51 @@ export class CloudService {
         return {data:{room:this.roomView(room,user),participation:this.participantView(part),history,submissions:history && 'submissions' in history?history.submissions:[],serverNow:now()}};
       }
       if(segments.length===3 && segments[2]==='leaderboard' && method==='GET') {
-        const room=this.visibleRoom(rid,user), histories=this.store.all('SELECT h.*,p.id participant_key,p.label participant_name,p.type participant_type,p.members_json participant_members_json FROM participants p LEFT JOIN histories h ON h.participant_id=p.id WHERE p.room_id=? AND NOT EXISTS(SELECT 1 FROM participant_departures d WHERE d.participant_id=p.id) ORDER BY p.created_at,p.id',rid);
-        const problems=[...new Set<string>(histories.flatMap(r=>r.problems_json?JSON.parse(r.problems_json):[]))];
-        const timing=roomTiming(room),statistics=this.statisticsView(room,histories,problems);
-        const rows=histories.map(r=>{
-          const view=r.id?this.historyView(r,false,user,true):undefined;
-          const identity=this.participantIdentity({label:r.participant_name,type:r.participant_type,members_json:r.participant_members_json});
-          return {participantId:r.participant_key,label:r.participant_name,...identity,rank:view?.rank||'—',rankSource:view?.rankSource||'unavailable',prize:view?.prize??null,prizeSource:view?.prizeSource||'unavailable',solved:view?.solved??0,penalty:view?.penalty??0,points:view?.points??null,scoring:view?.scoring||(['OI','IOI'].includes(room.scoring_system)?room.scoring_system:'ICPC'),cells:view?.cells||{},historyId:r.id,lastSyncedAt:r.updated_at,status:r.status||'scheduled',frozen:view?.frozen||false,canViewHistory:Boolean(r.id && this.historyVisible(r,user,true))};
+        const room=this.room(rid),viewerParticipantId=this.participant(rid,user.id)?.id;
+        if(room.creator_id!==user.id && !viewerParticipantId)return fail(403,'你尚未接受此 VP 房间的邀请');
+        const histories=this.store.all(`SELECT h.*,p.id participant_key,p.label participant_name,p.type participant_type,
+          p.members_json participant_members_json,p.user_id participant_user_id,p.team_id participant_team_id,p.captain_id participant_captain_id
+          FROM participants p LEFT JOIN histories h ON h.participant_id=p.id
+          WHERE p.room_id=? AND NOT EXISTS(SELECT 1 FROM participant_departures d WHERE d.participant_id=p.id)
+          ORDER BY p.created_at,p.id`,rid);
+        const at=Date.now(),timing=roomTiming(room,at),ended=at>=Date.parse(timing.endsAt);
+        const problemLabels=new Set<string>();
+        const participants=histories.map(r=>this.participantView({id:r.participant_key,label:r.participant_name,type:r.participant_type,
+          members_json:r.participant_members_json,user_id:r.participant_user_id,team_id:r.participant_team_id,captain_id:r.participant_captain_id}));
+        const rows=histories.map((r,index)=>{
+          const participant=participants[index];
+          const problems:string[]=r.problems_json?JSON.parse(r.problems_json):[];
+          for(const problem of problems)problemLabels.add(problem);
+          const scoreRoom=r.room_id===rid?room:r.room_id?this.room(r.room_id):undefined;
+          const frozen=Boolean(scoreRoom && (scoreRoom===room?timing:roomTiming(scoreRoom,at)).frozen);
+          const score=r.id?this.historyScore(r,scoreRoom,at,frozen,!ended,false,problems).score:undefined;
+          const prize=r.id?this.historyPrize(r,scoreRoom,at):{prize:null,prizeSource:'unavailable'};
+          const canViewHistory=Boolean(r.id && (r.owner_id===user.id || participant.members.some(member=>member.id===user.id) ||
+            (scoreRoom===room?ended:this.historyVisible(r,user,true))));
+          return {participantId:participant.id,label:participant.label,participantTitle:participant.participantTitle,participantSubtitle:participant.participantSubtitle,
+            ...prize,...(score??{rankSource:'unavailable',solved:0,penalty:0,points:null,scoring:['OI','IOI'].includes(room.scoring_system)?room.scoring_system:'ICPC',cells:{}}),
+            rank:score?.rank||'—',historyId:r.id,lastSyncedAt:r.updated_at,status:r.status||'scheduled',frozen,canViewHistory};
         }).sort((a,b)=>a.points!==null||b.points!==null?(b.points??0)-(a.points??0)||a.penalty-b.penalty:b.solved-a.solved||a.penalty-b.penalty);
-        return {data:{room:this.roomView(room,user),...timing,rows,problems,...statistics,serverNow:now()}};
+        const problems=[...problemLabels],statistics=this.statisticsView(room,histories,problems,at);
+        const roomData=this.roomView(room,user,{participants,viewerParticipantId},at);
+        return {data:{room:roomData,...timing,rows,problems,...statistics,serverNow:roomData.serverNow}};
       }
       if(segments.length===3 && segments[2]==='virtual-board' && method==='GET') {
-        const room=this.visibleRoom(rid,user),source=roomBoardSource(room);
-        const archive=source?await loadRoomArchive(source):null;
-        const current=this.visibleRoom(rid,user);
+        let room=this.room(rid),viewerParticipantId=this.participant(rid,user.id)?.id;
+        if(room.creator_id!==user.id && !viewerParticipantId)return fail(403,'你尚未接受此 VP 房间的邀请');
+        const source=roomBoardSource(room);
+        let archive=null;
+        if(source) {
+          archive=await loadRoomArchive(source);
+          room=this.room(rid);
+          viewerParticipantId=this.participant(rid,user.id)?.id;
+          if(room.creator_id!==user.id && !viewerParticipantId)return fail(403,'你尚未接受此 VP 房间的邀请');
+          if(roomBoardSource(room)!==source)archive=null;
+        }
         const histories=this.store.all('SELECT h.*,p.id participant_key,p.label participant_name,p.type participant_type,p.members_json participant_members_json FROM participants p LEFT JOIN histories h ON h.participant_id=p.id AND h.mode=\'vp\' AND h.room_id=p.room_id WHERE p.room_id=? AND NOT EXISTS(SELECT 1 FROM participant_departures d WHERE d.participant_id=p.id) ORDER BY p.created_at,p.id',rid);
         for(const row of histories)row.participant_name=this.participantIdentity({label:row.participant_name,type:row.participant_type,members_json:row.participant_members_json}).participantTitle;
-        const snapshot=source?null:this.store.one('SELECT snapshot_json FROM room_board_snapshots WHERE room_id=?',rid);
-        return {data:buildVirtualBoard(current,histories,this.participant(rid,user.id)?.id,
-          roomBoardSource(current)===source?archive:null,snapshot?JSON.parse(snapshot.snapshot_json):null)};
+        const snapshot=roomBoardSource(room)?null:this.store.one('SELECT snapshot_json FROM room_board_snapshots WHERE room_id=?',rid);
+        return {data:buildVirtualBoard(room,histories,viewerParticipantId,archive,snapshot?JSON.parse(snapshot.snapshot_json):null)};
       }
       if(segments.length===3 && segments[2]==='prints' && method==='GET') {
         this.visibleRoom(rid,user);const part=this.participant(rid,user.id);return {data:part?this.store.all('SELECT j.*,p.label FROM prints j JOIN participants p ON p.id=j.participant_id WHERE j.participant_id=? ORDER BY j.created_at DESC LIMIT 1000',part.id).map(j=>this.printView(j)):[]};
@@ -810,7 +888,7 @@ export async function readBody(request:Request):Promise<Row> {
 export async function handleRequest(request:Request,segments:string[], service?:CloudService):Promise<Response> {
   const headers=new Headers({'Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff'});
   try {
-    if(request.method==='GET' && segments.join('/')==='client/releases/latest')return new Response(JSON.stringify({data:latestRelease()}),{headers});
+    if(request.method==='GET' && segments.join('/')==='client/releases/latest')return new Response(JSON.stringify({data:await latestRelease()}),{headers});
     const current=service||cloud();
     if(!['GET','HEAD','OPTIONS'].includes(request.method) && !request.headers.has('authorization')) {
       const origin=request.headers.get('origin');

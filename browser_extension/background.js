@@ -5,12 +5,27 @@ const domains = new Set(hosts.flatMap(host => [host,'.'+host]));
 const labels = {'Codeforces':['codeforces.com'],'QOJ':['qoj.ac','contest.ucup.ac'],
   'CWNUOJ':['oj.cwnupaa.com','cwnupaa.com'],'牛客':['ac.nowcoder.com','nowcoder.com']};
 const firstPartySite = domain => 'https://' + domain.replace(/^\./,'').split('.').slice(-2).join('.');
+const supportsCodeforcesRequests = chrome.scripting?.executeScript && chrome.tabs?.query;
 let port = null;
 let sending = false;
+let refreshQueued = false;
 let counts = {};
 let readErrors = [];
 let rpcBusy = false;
 let rpcReady = false;
+let rpcTimer;
+let rpcDelay = 1000;
+let reconnectDelay = 3000;
+
+function scheduleRpcPoll(connection) {
+  if (!rpcReady || rpcTimer !== undefined || port !== connection) return;
+  rpcTimer = setTimeout(() => {
+    rpcTimer = undefined;
+    if (port === connection && rpcReady && !rpcBusy) {
+      try {connection.postMessage({type:'cf-request-poll'});} catch (_) {/* onDisconnect reconnects the port. */}
+    }
+  }, rpcDelay);
+}
 
 // This fixed function runs in the existing page's isolated world. Jobs contain
 // only validated URLs/form values; they can never provide executable script.
@@ -111,7 +126,7 @@ async function performCodeforcesRequest(job, connection) {
 }
 
 async function synchronize() {
-  if (sending) return;
+  if (sending) {refreshQueued = true; return;}
   sending = true;
   try {
     let saved = await chrome.storage.local.get('profileId');
@@ -122,9 +137,20 @@ async function synchronize() {
       const connection=port;
       connection.onMessage.addListener(async message => {
         if(port!==connection)return;
-        if (message.type === 'stored') {rpcReady=true;await chrome.storage.local.set({connected:true, updatedAt:Date.now(), error:'',
-          counts, readErrors, profile:profileId.slice(-8)});}
-        if (message.type === 'cf-request-job' && message.job) await performCodeforcesRequest(message.job,connection);
+        if (message.type === 'stored') {
+          reconnectDelay = 3000;
+          if (!rpcReady && supportsCodeforcesRequests) {
+            rpcReady = true;
+            rpcDelay = 1000;
+            scheduleRpcPoll(connection);
+          }
+          await chrome.storage.local.set({connected:true, updatedAt:Date.now(), error:'', counts, readErrors, profile:profileId.slice(-8)});
+        }
+        if (message.type === 'cf-request-job') {
+          rpcDelay = message.job ? 1000 : Math.min(rpcDelay * 2, 4000);
+          if (message.job) await performCodeforcesRequest(message.job, connection);
+          scheduleRpcPoll(connection);
+        }
       });
       connection.onDisconnect.addListener(async () => {
         if(port!==connection)return;
@@ -132,8 +158,12 @@ async function synchronize() {
         void chrome.runtime.lastError;
         port = null;
         rpcReady = false;
+        clearTimeout(rpcTimer);
+        rpcTimer = undefined;
         await chrome.storage.local.set({connected:false, error:'本地连接未建立。请先安装或更新 XCPC，再点击同步。'});
-        setTimeout(synchronize, 3000);
+        const delay = reconnectDelay;
+        reconnectDelay = Math.min(delay * 2, 30000);
+        setTimeout(synchronize, delay);
       });
     }
     const queries = hosts.flatMap(host => [{domain:host},
@@ -161,10 +191,16 @@ async function synchronize() {
       [...selected.values()].filter(c=>sites.includes(c.domain.replace(/^\./,'').replace(/^www\./,''))).length]));
     port.postMessage({type:'snapshot', source:navigator.userAgent.includes('Edg/') ? 'edge' : 'chrome',
       profile_id:profileId, user_agent:navigator.userAgent, cookies:[...selected.values()], read_errors:readErrors,
-      capabilities:chrome.scripting?.executeScript && chrome.tabs?.query ? ['cf-request-v1'] : []});
+      capabilities:supportsCodeforcesRequests ? ['cf-request-v1'] : []});
   } catch (_) {
     await chrome.storage.local.set({connected:false, error:'同步暂未完成，请检查 XCPC 安装及扩展权限。'});
-  } finally { sending = false; }
+  } finally {
+    sending = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      void synchronize();
+    }
+  }
 }
 
 chrome.cookies.onChanged.addListener(change => {
@@ -182,8 +218,6 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   if (message.type === 'sync') { synchronize().then(() => reply({ok:true})); return true; }
 });
-chrome.alarms.onAlarm.addListener(synchronize);
+chrome.alarms.onAlarm.addListener(alarm => {if (alarm.name === 'xcpc-login') synchronize();});
 chrome.alarms.create('xcpc-login', {periodInMinutes:0.5});
-setInterval(synchronize, 10000);
-setInterval(()=>{if(port&&rpcReady&&!rpcBusy)try{port.postMessage({type:'cf-request-poll'});}catch(_){}},1000);
 synchronize();

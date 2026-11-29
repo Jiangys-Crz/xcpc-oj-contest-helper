@@ -6,6 +6,7 @@ const incorrect = new Set(['WRONG-ANSWER','WA','RUN-ERROR','RUNTIME-ERROR','RE',
 const ignored = new Set(['TOO-LATE','IGNORED','HACK-SUCCESSFUL','HACK-UNSUCCESSFUL']);
 const compileErrors = new Set(['COMPILER-ERROR','COMPILATION-ERROR','CE']);
 const normalize = (value: string) => value.trim().toUpperCase().replace(/[ _]+/g,'-');
+const submissionOrder = new Intl.Collator(undefined,{numeric:true});
 export const pointScoring = (rules:Row) => ['CF','OI','IOI','WEEKLY'].includes(rules.scoring);
 
 /** Room scheduling controls the freeze, not a client's completion flag or clock. */
@@ -18,25 +19,27 @@ export function roomTiming(room: Row, at = Date.now()) {
 }
 
 /** Rebuild public totals from timestamped native results; never estimate a point formula. */
-export function publicScore(history: Row, room: Row, at: number, freeze: boolean, hidePractice = false) {
+export function publicScore(history: Row, room: Row, at: number, freeze: boolean, hidePractice = false,
+  {rules=JSON.parse(history.rules_json || '{}'),problems=JSON.parse(history.problems_json) as string[],
+    submissions=JSON.parse(history.submissions_json) as Row[],includeSubmissions=true}={}) {
   const timing=roomTiming(room,at), cutoff=timing.freezeAt?Date.parse(timing.freezeAt):Infinity, end=Date.parse(timing.endsAt);
-  const start=Date.parse(history.started_at || room.starts_at), rules=JSON.parse(history.rules_json || '{}');
+  const start=Date.parse(history.started_at || room.starts_at);
   const graded=pointScoring(rules), latest=rules.score_policy==='latest', subtasks=rules.score_policy==='subtasks', practiceOnly=history.mode==='bt';
-  const problems:string[]=JSON.parse(history.problems_json), cells:Row=Object.create(null), practiceCells:Row=Object.create(null);
+  const cells:Row=Object.create(null), practiceCells:Row=Object.create(null);
   for(const problem of problems) {
     cells[problem]={tries:0,pending:0,solved:false,practiceSolved:false};
     if(graded && !practiceOnly) {if(!subtasks)cells[problem].points=0;if(rules.problem_max_scores?.[problem]!==undefined)cells[problem].maxPoints=rules.problem_max_scores[problem];}
     practiceCells[problem]={tries:0,pending:0,solved:false};
   }
-  const submissions:Row[]=JSON.parse(history.submissions_json), visible:Row[]=[];
+  const visible:Row[]=[];
   const acceptedSeconds:Record<string,number>=Object.create(null);
-  for(const submission of [...submissions].sort((a,b)=>a.submittedAt.localeCompare(b.submittedAt)||a.id.localeCompare(b.id,undefined,{numeric:true}))) {
+  for(const submission of [...submissions].sort((a,b)=>a.submittedAt.localeCompare(b.submittedAt)||submissionOrder.compare(a.id,b.id))) {
     const time=Date.parse(submission.submittedAt);
     if(time>at)continue;
     const practice=practiceOnly || submission.practice || time>=end;
     if((freeze || hidePractice) && practice)continue;
     const hidden=freeze && time>=cutoff;
-    visible.push(hidden?{id:submission.id,problem:submission.problem,submittedAt:submission.submittedAt,verdict:'FROZEN',practice:false}:{...submission,practice});
+    if(includeSubmissions)visible.push(hidden?{id:submission.id,problem:submission.problem,submittedAt:submission.submittedAt,verdict:'FROZEN',practice:false}:{...submission,practice});
     if(!practiceOnly && time<start)continue;
     const cell=(practice?practiceCells:cells)[submission.problem];
     if(!cell || (!graded && !practice && cell.solved))continue;

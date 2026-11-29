@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
+
 from vp_helper import updater, commands
 from vp_helper.models import VPError
 
@@ -36,7 +38,7 @@ class CloudUpdaterTests(unittest.TestCase):
         manifest={'version':'0.9.0','revision':self.revision,'sha256':hashlib.sha256(blob).hexdigest(),
                   'sourceUrl':updater.CLOUD_SERVER+'/downloads/terminal/'+self.revision+'.tar.gz',**overrides}
         first=Mock();first.json.return_value={'data':manifest}
-        second=Mock();second.iter_content.return_value=[blob]
+        second=Mock(status_code=200, headers={});second.iter_content.return_value=[blob]
         return first,second
 
     def test_cloud_archive_installs_to_original_paths_with_verified_revision(self):
@@ -54,6 +56,55 @@ class CloudUpdaterTests(unittest.TestCase):
         with patch.object(updater,'_download',side_effect=self.responses(self.archive(),sha256='0'*64)), \
                 patch.object(updater.subprocess,'run') as install,self.assertRaisesRegex(VPError,'SHA256'):
             updater.cloud_update(self.data)
+        install.assert_not_called()
+
+    def test_interrupted_download_resumes_and_checks_the_complete_archive(self):
+        blob = self.archive()
+        split = len(blob) // 2
+        manifest, first = self.responses(blob)
+        manifest.status_code = 200
+
+        def interrupted(_chunk_size):
+            yield blob[:split]
+            raise requests.ConnectionError('disconnected')
+
+        first.iter_content.side_effect = interrupted
+        resumed = Mock(status_code=206, headers={'Content-Range': f'bytes {split}-{len(blob)-1}/{len(blob)}'})
+        resumed.iter_content.return_value = [blob[split:]]
+        with patch.object(requests.Session, 'get', side_effect=[manifest, first, resumed]) as fetch, \
+                patch.object(updater, '_wait_for_retry') as wait, patch.object(updater.subprocess, 'run') as install:
+            updater.cloud_update(self.data)
+        self.assertNotIn('Range', fetch.call_args_list[1].kwargs['headers'])
+        self.assertEqual(fetch.call_args.kwargs['headers']['Range'], f'bytes={split}-')
+        self.assertEqual(fetch.call_args.kwargs['headers']['Accept-Encoding'], 'identity')
+        first.close.assert_called_once()
+        resumed.close.assert_called_once()
+        wait.assert_called_once_with(0)
+        install.assert_called_once()
+
+    def test_incomplete_archive_handles_a_full_retry_from_an_origin_without_ranges(self):
+        blob = self.archive()
+        manifest, complete = self.responses(blob)
+        short = Mock(status_code=200, headers={'Content-Length': str(len(blob))})
+        short.iter_content.return_value = [blob[:20]]
+        with patch.object(updater, '_download', side_effect=[manifest, short, complete]) as fetch, \
+                patch.object(updater, '_wait_for_retry'), patch.object(updater.subprocess, 'run') as install:
+            updater.cloud_update(self.data)
+        self.assertEqual(fetch.call_args.kwargs['offset'], 20)
+        install.assert_called_once()
+
+    def test_mismatched_range_never_installs_or_retries(self):
+        blob = self.archive()
+        manifest, first = self.responses(blob)
+        first.headers['Content-Length'] = str(len(blob))
+        first.iter_content.return_value = [blob[:20]]
+        wrong = Mock(status_code=206, headers={'Content-Range': f'bytes 19-{len(blob)-1}/{len(blob)}'})
+        with patch.object(updater, '_download', side_effect=[manifest, first, wrong]) as fetch, \
+                patch.object(updater, '_wait_for_retry'), patch.object(updater.subprocess, 'run') as install, \
+                self.assertRaisesRegex(updater.CloudUnavailable, '续传范围'):
+            updater.cloud_update(self.data)
+        self.assertEqual(fetch.call_count, 3)
+        wrong.iter_content.assert_not_called()
         install.assert_not_called()
 
     def test_manifest_cannot_redirect_client_to_third_party_or_plaintext(self):

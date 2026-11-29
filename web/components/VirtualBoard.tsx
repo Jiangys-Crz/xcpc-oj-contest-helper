@@ -1,10 +1,11 @@
 'use client';
 
-import {memo,useId,useLayoutEffect,useMemo,useRef,useState,type CSSProperties,type UIEvent} from 'react';
+import {memo,useCallback,useId,useLayoutEffect,useMemo,useRef,useState,type CSSProperties,type UIEvent} from 'react';
 import {ExternalLink,EyeOff,Filter,Info,ListOrdered,LockKeyhole,Pin,RefreshCw,Search,Users,X} from 'lucide-react';
 import {useResource} from './api';
 import {dateTime,Empty,ErrorBox,Loading} from './shared';
-import {roomPhase,roomPhaseLabel} from './roomStatus';
+import {roomPhase,roomPhaseLabel,roomScheduleTimes} from './roomStatus';
+import {useServerClock} from './serverClock';
 import type {Room} from './types';
 import type {VirtualBoard as Board,VirtualRow} from '../lib/virtual-board';
 import styles from './VirtualBoard.module.css';
@@ -170,9 +171,14 @@ const Standings=memo(function Standings({board,rows,pins,filtered}:{board:Board;
   </div>;
 });
 
-function BoardClock({room,now}:{room:Room;now:number}) {
-  const start=Date.parse(room.startsAt),end=Date.parse(room.endsAt||'');
-  const duration=Math.floor(Number.isFinite(end)?(end-start)/1000:room.durationSeconds??0);
+function BoardClock({room}:{room:Room}) {
+  const {start,end}=roomScheduleTimes(room);
+  const duration=Math.floor((end-start)/1000);
+  const nextUpdate=useCallback((now:number)=>{
+    if(!(duration>0&&now<end))return Infinity;
+    return Math.min(end,start+Math.max(1,Math.floor((now-start)/1000)+1)*1000);
+  },[start,end,duration]);
+  const now=useServerClock(room.serverNow,nextUpdate);
   if (!Number.isFinite(start)||!Number.isFinite(duration)||duration<=0) return null;
   const elapsed=Math.min(duration,Math.max(0,Math.floor((now-start)/1000)));
   return <div className={styles.clock}>
@@ -215,7 +221,7 @@ export function VirtualBoard({room,now}:{room:Room;now:number}) {
     </header>
     <div className={styles.toolbar}>
       <h2 className={styles.title}>队伍排名<small>Team Rank</small></h2>
-      <BoardClock room={room} now={now}/>
+      <BoardClock room={room}/>
       <div className={styles.filters}>
         <div className={styles.filter}>
           <Filter size={14} aria-hidden="true"/>

@@ -33,7 +33,7 @@ async function test() {
     alarms:{onAlarm:event('alarm'),create(name,options) {assert.equal(name,'xcpc-login');assert.equal(options.periodInMinutes,.5);}},
   };
   const context = {chrome,navigator:{userAgent:'Synthetic Edg/150'},crypto:{randomUUID:()=> '01234567-89ab-cdef-0123-456789abcdef'},
-    setTimeout:fn=>pending.push(fn),setInterval:fn=>{listeners.interval=fn;}};
+    setTimeout:fn=>pending.push(fn),clearTimeout() {}};
   const script = fs.readFileSync(path.join(__dirname,'../browser_extension/background.js'),'utf8');
   vm.runInNewContext(script,context);
   const flush = () => new Promise(resolve=>setImmediate(resolve));

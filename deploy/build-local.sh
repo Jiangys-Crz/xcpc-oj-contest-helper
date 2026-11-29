@@ -37,6 +37,7 @@ docker run --rm --platform "$platform" -v "$root/web:/source:ro" -v "$root/deplo
   cp package.json package-lock.json /payload/release/
   mkdir -p /payload/release/.next
   cp -a /source/.next/static /payload/release/.next/
+  find /payload/release/.next/static -type f \( -name "*.js" -o -name "*.css" \) -exec gzip -kn -- {} +
   if [ -d /source/public ]; then cp -a /source/public /payload/release/; fi
   cp /output/node24-runtime /payload/runtime/node
   npm install --prefix /payload/runtime/pm2 pm2@7.1.1 --omit=dev --prefer-offline --no-audit --no-fund

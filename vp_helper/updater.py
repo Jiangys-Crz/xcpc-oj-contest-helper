@@ -1,18 +1,20 @@
 """Update the installed application without changing the user's checkout."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 
 import requests
-import sys
 
 from .models import VPError
 from .storage import read_json
@@ -103,22 +105,94 @@ def installer_command(source: Path, data: dict) -> list[str]:
 
 
 CLOUD_SERVER = "https://vp.cwnupaa.com"
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+DOWNLOAD_ATTEMPTS = 3
 
 
 class CloudUnavailable(VPError):
     """A server connection failure leaves the installed release intact."""
 
 
-def _download(url, *, stream=False):
+class _RetryableDownload(CloudUnavailable):
+    """A temporary connection or server failure during a release transfer."""
+
+
+def _download(session, url, *, stream=False, offset=0):
+    headers = {'User-Agent': 'XCPC-Updater/0.9', 'Accept': 'application/json'}
+    if stream:
+        headers.update({'Accept': 'application/gzip', 'Accept-Encoding': 'identity'})
+    if offset:
+        headers['Range'] = f'bytes={offset}-'
     try:
-        result = requests.get(url, timeout=(4, 30), allow_redirects=False, stream=stream,
-                              headers={'User-Agent':'XCPC-Updater/0.9','Accept':'application/json' if not stream else 'application/gzip'})
+        result = session.get(url, timeout=(4, 30), allow_redirects=False, stream=stream, headers=headers)
+    except (requests.ConnectionError, requests.Timeout):
+        raise _RetryableDownload('公网更新服务器连接失败，请检查网络后重试；原版本未修改。') from None
     except requests.RequestException:
         raise CloudUnavailable('公网更新服务器连接失败，请检查网络后重试；原版本未修改。') from None
-    if result.status_code != 200:
-        result.close()
-        raise CloudUnavailable('公网更新服务器暂不可用，请稍后重试；原版本未修改。')
-    return result
+    if result.status_code == 200 or (offset and result.status_code == 206):
+        return result
+    result.close()
+    error = _RetryableDownload if result.status_code in (429, 500, 502, 503, 504) else CloudUnavailable
+    raise error('公网更新服务器暂不可用，请稍后重试；原版本未修改。')
+
+
+def _archive_size(response, offset):
+    if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+        raise CloudUnavailable('更新源码响应的编码无效，原版本未修改。')
+    if response.status_code == 206:
+        match = re.fullmatch(r'bytes ([0-9]{1,10})-([0-9]{1,10})/([0-9]{1,10})',
+                             response.headers.get('Content-Range', ''))
+        if not match:
+            raise CloudUnavailable('更新源码续传范围无效，原版本未修改。')
+        start, end, size = map(int, match.groups())
+        if start != offset or end < start or end != size - 1:
+            raise CloudUnavailable('更新源码续传范围无效，原版本未修改。')
+    else:
+        length = response.headers.get('Content-Length')
+        if length is None:
+            return None
+        if not re.fullmatch(r'[0-9]{1,10}', length):
+            raise CloudUnavailable('更新源码响应长度无效，原版本未修改。')
+        size = int(length)
+    if size > MAX_ARCHIVE_BYTES:
+        raise VPError('更新源码压缩包过大，原版本未修改。')
+    return size
+
+
+def _download_archive(session, url, archive, checksum):
+    digest = hashlib.sha256()
+    total = 0
+    with archive.open('wb') as target:
+        for attempt in range(DOWNLOAD_ATTEMPTS):
+            try:
+                with closing(_download(session, url, stream=True, offset=total)) as response:
+                    if total and response.status_code == 200:
+                        # An older origin may ignore Range and return the full archive.
+                        target.seek(0)
+                        target.truncate()
+                        digest = hashlib.sha256()
+                        total = 0
+                    size = _archive_size(response, total)
+                    for chunk in response.iter_content(256 * 1024):
+                        total += len(chunk)
+                        if total > MAX_ARCHIVE_BYTES:
+                            raise VPError('更新源码压缩包过大，原版本未修改。')
+                        if size is not None and total > size:
+                            raise CloudUnavailable('更新源码响应长度无效，原版本未修改。')
+                        digest.update(chunk)
+                        target.write(chunk)
+                    if size is not None and total < size:
+                        raise _RetryableDownload('云端源码下载未完成。')
+            except (_RetryableDownload, requests.RequestException):
+                if digest.hexdigest() == checksum:
+                    return
+                if attempt == DOWNLOAD_ATTEMPTS - 1:
+                    raise CloudUnavailable('云端源码下载未完成，请稍后重试；原版本未修改。') from None
+                _wait_for_retry(attempt)
+                continue
+            if digest.hexdigest() != checksum:
+                raise VPError('更新源码 SHA256 校验失败，原版本未修改。')
+            return
 
 
 def safe_extract(archive, destination):
@@ -151,9 +225,19 @@ def safe_extract(archive, destination):
     return matches[0]
 
 
-def cloud_update(data):
-    print('正在检查公网服务器最新版本…', flush=True)
-    response = _download(CLOUD_SERVER + '/api/client/releases/latest')
+def _wait_for_retry(attempt):
+    time.sleep(random.uniform(0.5, 1.0) * 2 ** attempt)
+
+
+def _release_manifest(session):
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        try:
+            response = _download(session, CLOUD_SERVER + '/api/client/releases/latest')
+            break
+        except _RetryableDownload:
+            if attempt == DOWNLOAD_ATTEMPTS - 1:
+                raise
+            _wait_for_retry(attempt)
     try:
         manifest = response.json()['data']
     except (ValueError, KeyError, TypeError):
@@ -169,32 +253,23 @@ def cloud_update(data):
             or not re.fullmatch(r'[0-9a-f]{64}',checksum)
             or manifest.get('sourceUrl') != CLOUD_SERVER + '/downloads/terminal/' + revision + '.tar.gz'):
         raise VPError('云端更新清单的来源或校验值无效，原版本未修改。')
+    return manifest
+
+
+def cloud_update(data):
     key = hashlib.sha256(data['install_root'].encode()).hexdigest()[:16]
     cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home()/'.cache'))/'vp/updates'/key
-    with update_lock(cache/'update.lock'):
+    with update_lock(cache/'update.lock'), requests.Session() as session:
+        print('正在检查公网服务器最新版本…', flush=True)
+        manifest = _release_manifest(session)
+        revision = manifest['revision']
         if revision == data.get('source_revision'):
             print('已是最新版本（' + revision[:8] + '）。')
             return
         with tempfile.TemporaryDirectory(prefix='cloud-source-',dir=cache) as temporary:
             folder = Path(temporary)
             archive = folder/'release.tar.gz'
-            response = _download(manifest['sourceUrl'], stream=True)
-            digest = hashlib.sha256()
-            total = 0
-            try:
-                with archive.open('wb') as target:
-                    for chunk in response.iter_content(1024*1024):
-                        total += len(chunk)
-                        if total > 512*1024*1024:
-                            raise VPError('更新源码压缩包过大，原版本未修改。')
-                        digest.update(chunk)
-                        target.write(chunk)
-            except requests.RequestException:
-                raise CloudUnavailable('云端源码下载未完成。') from None
-            finally:
-                response.close()
-            if digest.hexdigest() != checksum:
-                raise VPError('更新源码 SHA256 校验失败，原版本未修改。')
+            _download_archive(session, manifest['sourceUrl'], archive, manifest['sha256'])
             try:
                 source = safe_extract(archive, folder/'source')
             except tarfile.TarError:
