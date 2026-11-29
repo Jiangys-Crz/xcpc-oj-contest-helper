@@ -5,7 +5,7 @@ const vm=require('node:vm');
 const path=require('node:path');
 
 async function main(){
-  const profile='01234567-89ab-cdef-0123-456789abcdef',messages=[],listeners={},values={profileId:profile},injections=[],calls=[],intervals=[];
+  const profile='01234567-89ab-cdef-0123-456789abcdef',messages=[],listeners={},values={profileId:profile},injections=[],calls=[],timers=[];
   let tabs=[{id:7,url:'https://codeforces.com/gym/106554',incognito:false}],account='MyHandle',freshAccount='MyHandle',challenge=false,expiredAfterRead=false,opaqueRedirect=false;
   const event=name=>({addListener(fn){listeners[name]=fn;}});
   const header=()=>({href:'https://codeforces.com/profile/'+account});
@@ -26,16 +26,29 @@ async function main(){
     if(expiredAfterRead)context.testJob.expires_at=Date.now()/1000-1;
     return response('<form>fixture</form><script>window._ftaa="fresh-ftaa";window._bfaa="fresh-bfaa";</script>',200,url);
   };
-  const context={chrome,navigator:{userAgent:'Fixture Chrome/150'},crypto:{randomUUID:()=>profile},setInterval(fn){intervals.push(fn);},setTimeout(){},
+  const context={chrome,navigator:{userAgent:'Fixture Chrome/150'},crypto:{randomUUID:()=>profile},
+    setTimeout(fn,delay){const timer={fn,delay};timers.push(timer);return timer;},clearTimeout(){},
     URL,TextEncoder,TextDecoder,DOMParser,document,location:new URL('https://codeforces.com/gym/106554'),fetch,FormData,Blob,Date,unescape};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../browser_extension/background.js'),'utf8'),context);
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual([...messages[0].capabilities],['cf-request-v1']);
-  intervals.at(-1)();assert.equal(messages.length,1); // A port cannot poll until its first snapshot is acknowledged.
-  await listeners.ack({type:'stored'});intervals.at(-1)();assert.equal(messages.at(-1).type,'cf-request-poll');
+  assert.equal(timers.length,0); // A port cannot poll until its first snapshot is acknowledged.
+  const poll = delay => {
+    assert.equal(timers.length,1);
+    const timer=timers.shift();
+    assert.equal(timer.delay,delay);
+    timer.fn();
+    assert.equal(messages.at(-1).type,'cf-request-poll');
+    assert.equal(timers.length,0); // Only one poll is in flight.
+  };
+  await listeners.ack({type:'stored'});poll(1000);
+  await listeners.ack({type:'cf-request-job',job:null});poll(2000);
+  await listeners.ack({type:'cf-request-job',job:null});poll(4000);
+  await listeners.ack({type:'cf-request-job',job:null});poll(4000);
   const job=()=>({id:'a'.repeat(32),source:'chrome',profile_id:profile,method:'POST',url:'https://codeforces.com/gym/106554/submit/H?csrf_token=old',expected_handle:'myhandle',
     data:{contestId:['106554'],submittedProblemIndex:['H'],programTypeId:['89'],csrf_token:['old'],_tta:['old'],source:['fixture-code']},expires_at:Date.now()/1000+30});
-  context.testJob=job();await vm.runInContext('performCodeforcesRequest(testJob,port)',vm.createContext({...context,port}));
+  await listeners.ack({type:'cf-request-job',job:job()});
+  assert.equal(timers[0].delay,1000); // A handled job restores the active cadence.
   assert.equal(injections[0].world,'ISOLATED');assert.deepEqual([...injections[0].target.frameIds],[0]);
   assert.equal(calls.length,2);assert.equal(calls[0].options.method,undefined);assert.equal(calls[1].options.method,'POST');
   assert.equal(calls[1].options.credentials,'same-origin');assert.equal(calls[1].options.body.get('source'),'fixture-code');

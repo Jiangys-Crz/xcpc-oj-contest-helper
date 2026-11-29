@@ -110,19 +110,70 @@ export function normalizeRoomSnapshot(value:unknown,problems:string[],room:Row,a
   return {elapsed:data.elapsed!,released:data.released,revealed,rows};
 }
 
-function matchArchiveProblems(archive:Archive,native:string[]):Archive|null {
+function matchArchiveProblems(archive:Archive,native:string[]) {
   const original=archive.metadata.problems;
-  if (!native.length || JSON.stringify(native)===JSON.stringify(original)) return archive;
+  if (!native.length || native.length===original.length && native.every((label,index)=>label===original[index]))
+    return {labels:original,byOriginal:null};
   if (archive.metadata.source_format!=='xcpcio' || native.length!==original.length) return null;
   const key=(label:string)=>label.normalize('NFKC').trim().toLowerCase();
   const byKey=new Map(native.map(label=>[key(label),label]));
   const labels=original.map(label=>byKey.get(key(label)));
   if (byKey.has('') || labels.includes(undefined) || new Set(labels).size!==native.length) return null;
-  const byOriginal=new Map(original.map((label,index)=>[label,labels[index]!]));
-  return {
-    metadata:{...archive.metadata,problems:native},
-    events:archive.events.map(event=>({...event,problem:byOriginal.get(event.problem)!})),
-  };
+  return {labels:native,byOriginal:new Map(original.map((label,index)=>[label,labels[index]!]))};
+}
+
+type OriginalProjection={rows:{row:VirtualRow;solveTimes:Record<string,number>}[];counts:{submitted:number;attempted:number}[]};
+type CachedProjection={archive:WeakRef<Archive>;key:string;at:number;nextEvent:number;cells:number;value:OriginalProjection};
+const archiveProjections=new Map<string,CachedProjection>();
+const projectionCellBudget=40000;
+
+function projectArchive(archive:Archive,contest:Row,problems:string[],byOriginal:Map<string,string>|null,
+  rules:Row,at:number,frozen:boolean,statisticsCutoff:number):OriginalProjection {
+  const roomId=contest.id as string|undefined;
+  const key=JSON.stringify([contest.starts_at,contest.duration_seconds,contest.freeze_minutes,problems,rules,frozen,statisticsCutoff]);
+  const existing=roomId?archiveProjections.get(roomId):undefined;
+  // Original standings change at replay events or when the room rules and freeze state change.
+  if(existing?.archive.deref()===archive && existing.key===key && existing.at<=at && at<existing.nextEvent)return existing.value;
+
+  const eventsByTeam=new Map<string,Row[]>();
+  const counts=problems.map(()=>({submitted:0,attempted:new Set<string>()}));
+  const problemIndex=new Map(problems.map((label,index)=>[label,index]));
+  const start=Date.parse(contest.starts_at);
+  let nextEvent=Infinity;
+  for (const event of archive.events) {
+    const when=start+event.time*1000;
+    if (when>at) {nextEvent=Math.min(nextEvent,when);continue;}
+    const problem=byOriginal?.get(event.problem)??event.problem;
+    if (when<statisticsCutoff) {
+      const count=counts[problemIndex.get(problem)!];
+      count.submitted++;
+      count.attempted.add(event.team);
+    }
+    const submission={id:event.id,problem,submittedAt:new Date(when).toISOString(),verdict:event.verdict};
+    const entries=eventsByTeam.get(event.team);
+    if (entries) entries.push(submission); else eventsByTeam.set(event.team,[submission]);
+  }
+  const rows=archive.metadata.teams.map(team=>{
+    const score=publicScore({started_at:contest.starts_at},contest,at,frozen,true,
+      {rules,problems,submissions:eventsByTeam.get(team.id)??[],includeSubmissions:false});
+    const row:VirtualRow={id:'original:'+team.id,name:team.team_name||team.name,organization:team.organization,members:team.members,female:team.female,
+      kind:team.official?'official':'starred',solved:score.solved,penalty:score.penalty,cells:score.cells};
+    return {row,solveTimes:score.acceptedSeconds};
+  });
+  const value={rows,counts:counts.map(count=>({submitted:count.submitted,attempted:count.attempted.size}))};
+  const cells=rows.length*Math.max(1,problems.length);
+  if(roomId && cells<=projectionCellBudget) {
+    archiveProjections.delete(roomId);
+    let totalCells=cells;
+    for(const entry of archiveProjections.values())totalCells+=entry.cells;
+    for(const [id,entry] of archiveProjections) {
+      if(archiveProjections.size<4 && totalCells<=projectionCellBudget)break;
+      archiveProjections.delete(id);
+      totalCells-=entry.cells;
+    }
+    archiveProjections.set(roomId,{archive:new WeakRef(archive),key,at,nextEvent,cells,value});
+  }
+  return value;
 }
 
 export function buildVirtualBoard(room:Row,histories:Row[],myId:string|undefined,archive:Archive|null,snapshot:Snapshot|null,at=Date.now()):VirtualBoard {
@@ -133,67 +184,64 @@ export function buildVirtualBoard(room:Row,histories:Row[],myId:string|undefined
   if (archive && (room.duration_seconds && archive.metadata.duration!==initialTiming.durationSeconds
       || nativeRules.penalty_minutes!==undefined && nativeRules.penalty_minutes!==archive.metadata.penalty_minutes
       || nativeRules.compile_penalty)) archive=null;
-  if (archive) archive=matchArchiveProblems(archive,nativeProblems);
+  const archiveProblems=archive?matchArchiveProblems(archive,nativeProblems):null;
+  if (!archiveProblems) archive=null;
   if (sourceUrl) snapshot=null;
   const contest=archive?{...room,duration_seconds:archive.metadata.duration}:room;
   const timing=roomTiming(contest,at),started=at>=Date.parse(room.starts_at);
-  const problems=archive?.metadata.problems??nativeProblems;
+  const problems=archiveProblems?.labels??nativeProblems;
   const system=room.scoring_system||'ICPC', graded=['OI','IOI'].includes(system);
   const rowProblemOrder=system==='CCPC' && !timing.frozen && at<Date.parse(timing.endsAt);
   const solveTimes=new WeakMap<VirtualRow,Record<string,number>>();
   const penaltyRules=archive?{...nativeRules,penalty_minutes:archive.metadata.penalty_minutes,penalty_rounding:archive.metadata.penalty_rounding}:null;
-  const official=snapshot?.rows.map(row=>({...row,id:'original:'+row.id}))??[];
-  const eventsByTeam=new Map<string,Row[]>();
-  const counts=problems.map(()=>({submitted:0,attempted:new Set<string>()}));
-  const problemIndex=new Map(problems.map((label,index)=>[label,index]));
   const start=Date.parse(room.starts_at);
   const ccpcFrozen=system==='CCPC' && timing.frozen;
   const statisticsCutoff=ccpcFrozen?Date.parse(timing.freezeAt!):Infinity;
   const participantLimit=snapshot && !ccpcFrozen?Math.min(at,start+snapshot.elapsed*1000):at;
-  if (archive) {
-    for (const event of archive.events) {
-      const when=start+event.time*1000;
-      if (when>at) continue;
-      if (when<statisticsCutoff) {
-        const count=counts[problemIndex.get(event.problem)!];
-        count.submitted++;
-        count.attempted.add(event.team);
-      }
-      const submission={id:event.id,problem:event.problem,submittedAt:new Date(when).toISOString(),verdict:event.verdict};
-      const entries=eventsByTeam.get(event.team);
-      if (entries) entries.push(submission); else eventsByTeam.set(event.team,[submission]);
-    }
-    for (const team of archive.metadata.teams) {
-      const score=publicScore({started_at:room.starts_at,problems_json:JSON.stringify(problems),rules_json:JSON.stringify(penaltyRules),
-        submissions_json:JSON.stringify(eventsByTeam.get(team.id)??[])},contest,at,timing.frozen,true);
-      const row:VirtualRow={id:'original:'+team.id,name:team.team_name||team.name,organization:team.organization,members:team.members,female:team.female,
-        kind:team.official?'official':'starred',solved:score.solved,penalty:score.penalty,cells:score.cells};
-      official.push(row);
-      solveTimes.set(row,score.acceptedSeconds);
-    }
-  }
-  const visible=new Set(problems.filter(label=>!rowProblemOrder ||
-    (archive?official.filter(row=>row.cells[label]?.solved).length>=50:snapshot?.revealed.includes(label))));
-  const hidden=problems.filter(label=>!visible.has(label));
+  const original=archive && archiveProblems && penaltyRules
+    ?projectArchive(archive,contest,problems,archiveProblems.byOriginal,penaltyRules,at,timing.frozen,statisticsCutoff):null;
+  const official=original?original.rows.map(({row,solveTimes:times})=>{
+    const copy={...row};
+    solveTimes.set(copy,times);
+    return copy;
+  }):snapshot?.rows.map(row=>({...row,id:'original:'+row.id}))??[];
+  const visible=new Set<string>();
   const solveAt=(row:VirtualRow,label:string)=>solveTimes.get(row)?.[label]??(row.cells[label]?.solveTime??Infinity)*60;
   const firstRows=new Map<string,string>();
+  const revealed=new Set(snapshot?.revealed);
   const stats=problems.map((label,index)=>{
-    const solvedRows=official.filter(row=>row.cells[label]?.solved);
-    const earliestTime=Math.min(...solvedRows.map(row=>solveAt(row,label)));
-    const earliest=Number.isFinite(earliestTime)?solvedRows.filter(row=>solveAt(row,label)===earliestTime):[];
-    if (earliest.length===1) firstRows.set(label,earliest[0].id);
-    if (!visible.has(label)) return {label:null,submitted:null,attempted:null,accepted:null,first:null,last:null};
-    const solved=solvedRows.map(row=>row.cells[label].solveTime).filter((t):t is number=>t!=null);
-    const first=solved.length?Math.min(...solved):null;
-    const attempts=official.map(row=>(row.cells[label]?.tries??0)+(ccpcFrozen?0:row.cells[label]?.pending??0));
-    return {label,submitted:archive?counts[index].submitted:snapshot?attempts.reduce((sum,count)=>sum+count,0):null,
-      attempted:archive?counts[index].attempted.size:snapshot?attempts.filter(Boolean).length:null,
-      accepted:archive||snapshot?solvedRows.length:null,first,last:solved.length?Math.max(...solved):null};
+    let accepted=0,submitted=0,attempted=0,earliestTime=Infinity,earliestId:string|undefined;
+    let first:number|null=null,last:number|null=null;
+    for(const row of official) {
+      const cell=row.cells[label];
+      if(!cell)continue;
+      if(snapshot) {
+        const attempts=(cell.tries??0)+(ccpcFrozen?0:cell.pending??0);
+        submitted+=attempts;
+        if(attempts)attempted++;
+      }
+      if(!cell.solved)continue;
+      accepted++;
+      const solvedAt=solveAt(row,label);
+      if(solvedAt<earliestTime) {earliestTime=solvedAt;earliestId=row.id;}
+      else if(solvedAt===earliestTime)earliestId=undefined;
+      if(cell.solveTime!=null) {
+        first=first===null?cell.solveTime:Math.min(first,cell.solveTime);
+        last=last===null?cell.solveTime:Math.max(last,cell.solveTime);
+      }
+    }
+    if(earliestId!==undefined)firstRows.set(label,earliestId);
+    if(rowProblemOrder && !(original?accepted>=50:revealed.has(label)))return {label:null,submitted:null,attempted:null,accepted:null,first:null,last:null};
+    visible.add(label);
+    return {label,submitted:original?original.counts[index].submitted:snapshot?submitted:null,
+      attempted:original?original.counts[index].attempted:snapshot?attempted:null,
+      accepted:original||snapshot?accepted:null,first,last};
   });
+  const hidden=problems.filter(label=>!visible.has(label));
   const roomRows=histories.map(row=>{
     const waiting=!row.id || ['scheduled','cancelled','failed'].includes(row.status);
-    const result=waiting?null:publicScore({...row,...(penaltyRules?{rules_json:JSON.stringify({...JSON.parse(row.rules_json||'{}'),...penaltyRules})}:{})},
-      contest,participantLimit,timing.frozen,true);
+    const result=waiting?null:publicScore(row,contest,participantLimit,timing.frozen,true,
+      {rules:penaltyRules?{...JSON.parse(row.rules_json||'{}'),...penaltyRules}:undefined,includeSubmissions:false});
     const participant:VirtualRow={id:row.participant_key,name:row.participant_name,organization:'Virtual Programming',
       members:JSON.parse(row.participant_members_json).map((member:Row)=>member.realname||member.username||member.useraccount).filter(Boolean),
       kind:'vp',solved:result?.solved??0,penalty:result?.penalty??0,points:result?.points??null,cells:result?.cells??{},waiting};

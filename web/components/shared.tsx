@@ -1,12 +1,14 @@
 'use client';
-import {useEffect,useId,useRef,useState} from 'react';
+import {useCallback,useEffect,useId,useRef,useState} from 'react';
 import Link from 'next/link';
 import {AlertCircle,Check,CheckCircle2,ChevronRight,Clock,Copy,Inbox,LoaderCircle,Search,X} from 'lucide-react';
 import {api,errorMessage} from './api';
 import type {Cell,User} from './types';
-import {roomPhase,roomPhaseLabel} from './roomStatus';
+import {roomPhase,roomPhaseLabel,roomScheduleTimes} from './roomStatus';
+import {useServerClock} from './serverClock';
 export const displayUser=(user:User)=>[user.username||user.useraccount,user.realname].filter(Boolean).join('-');
-export function dateTime(value:string|null|undefined){if(!value)return '—';const date=new Date(value);return Number.isNaN(date.getTime())?'—':new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(date);}
+const dateTimeFormatter=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+export function dateTime(value:string|null|undefined){if(!value)return '—';const time=Date.parse(value);return Number.isNaN(time)?'—':dateTimeFormatter.format(time);}
 export function PageHeader({eyebrow,title,description,actions}:{eyebrow?:string;title:string;description?:string;actions?:React.ReactNode}){return <header className="page-heading"><div><h1>{title}</h1>{description&&<p>{description}</p>}</div>{actions&&<div className="heading-actions">{actions}</div>}</header>}
 export function ErrorBox({message,onRetry,englishMessage}:{message:string;onRetry?:()=>void;englishMessage?:string}){if(!message)return null;return <div role="alert" className="message error-message"><AlertCircle size={17}/><span>{englishMessage&&/[\u3400-\u9fff]/.test(message)?englishMessage:message}</span>{onRetry&&<button className="text-button" onClick={onRetry}>Retry</button>}</div>}
 export function SuccessBox({message}:{message:string}){return message?<div role="status" className="message success-message"><CheckCircle2 size={17}/>{message}</div>:null;}
@@ -29,11 +31,14 @@ export function CopyButton({value,label='复制'}:{value:string;label?:string}){
 export function UserSearch({onSelect,exclude=[],english=false}:{onSelect:(user:User)=>void;exclude?:string[];english?:boolean}){const [term,setTerm]=useState('');const [users,setUsers]=useState<User[]>([]);const [loading,setLoading]=useState(false);const [error,setError]=useState('');const [searched,setSearched]=useState(false);useEffect(()=>{setSearched(false);setUsers([]);setError('');if(term.trim().length<2)return;const abort=new AbortController();const timer=setTimeout(async()=>{setLoading(true);try{setUsers(await api<User[]>('/api/users?search='+encodeURIComponent(term.trim()),'GET',undefined,abort.signal));setSearched(true);}catch(e){if(!abort.signal.aborted)setError(errorMessage(e));}finally{if(!abort.signal.aborted)setLoading(false);}},300);return()=>{clearTimeout(timer);abort.abort();};},[term]);return <div className="user-search"><label className="field-label" htmlFor="member-search">{english?'Name, student number or account':'姓名、学号或账号'}</label><div className="input-with-icon"><Search size={17}/><input id="member-search" value={term} onChange={e=>setTerm(e.target.value)} placeholder={english?'Enter at least 2 characters':'输入至少 2 个字符搜索'} autoComplete="off"/></div><ErrorBox message={error} englishMessage={english?'Unable to search users. Please try again.':undefined}/>{loading&&<Loading/>}{searched&&users.length===0&&<p className="muted small">{english?'No registered users found.':'未找到已登录过本系统的用户。'}</p>}<div className="search-results">{users.map(user=><div className="search-person" key={user.id}><div><strong>{user.realname||user.username||user.useraccount}</strong><span>{user.numberid||(english?'No student number':'未提供学号')} · {user.username||user.useraccount}</span></div><button className="button button-secondary button-small" disabled={exclude.includes(user.id)} onClick={()=>onSelect(user)}>{english?(exclude.includes(user.id)?'Already joined / invited':'Invite'):exclude.includes(user.id)?'已加入 / 已邀请':'邀请'}<ChevronRight size={14}/></button></div>)}</div></div>}
 export function BackLink({href,label}:{href:string;label:string}){return <Link className="back-link" href={href}>← {label}</Link>}
 export function Countdown({startsAt,endsAt,durationSeconds,serverNow,english=false}:{startsAt:string;endsAt?:string;durationSeconds?:number;serverNow?:string;english?:boolean}){
-  const serverTime=serverNow?Date.parse(serverNow):NaN;
-  const [now,setNow]=useState(()=>Number.isFinite(serverTime)?serverTime:Date.now());
-  const offset=useRef(Number.isFinite(serverTime)?serverTime-Date.now():0);
-  useEffect(()=>{const time=serverNow?Date.parse(serverNow):NaN;offset.current=Number.isFinite(time)?time-Date.now():0;setNow(Date.now()+offset.current);},[serverNow]);
-  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()+offset.current),1000);return()=>clearInterval(timer);},[]);
-  const phase=roomPhase({startsAt,endsAt,durationSeconds},now),remaining=Math.max(0,Math.ceil((Date.parse(startsAt)-now)/1000));
+  const schedule={startsAt,endsAt,durationSeconds};
+  const {start,end}=roomScheduleTimes(schedule);
+  const nextUpdate=useCallback((now:number)=>{
+    if(!Number.isFinite(start))return Infinity;
+    if(now<start)return start-(Math.ceil((start-now)/1000)-1)*1000;
+    return end>now?end:Infinity;
+  },[start,end]);
+  const now=useServerClock(serverNow,nextUpdate);
+  const phase=roomPhase(schedule,now),remaining=Math.max(0,Math.ceil((start-now)/1000));
   return <div className={`countdown countdown-${phase} ${phase==='ongoing'?'countdown-started':''}`}><Clock size={17}/><span>{phase==='upcoming'?(english?'Starts in':'即将开始'):roomPhaseLabel(phase,english)}</span>{phase==='upcoming'&&Number.isFinite(remaining)&&remaining>0&&<strong>{Math.floor(remaining/86400)>0?`${Math.floor(remaining/86400)} ${english?'days':'天'} `:''}{[Math.floor(remaining/3600)%24,Math.floor(remaining/60)%60,remaining%60].map(n=>String(n).padStart(2,'0')).join(':')}</strong>}</div>;
 }

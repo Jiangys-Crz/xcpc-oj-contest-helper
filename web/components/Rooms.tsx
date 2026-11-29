@@ -1,6 +1,7 @@
 'use client';
-import {FormEvent,useEffect,useRef,useState} from 'react';
+import {FormEvent,useCallback,useEffect,useState} from 'react';
 import Link from 'next/link';
+import {useRouter} from 'next/navigation';
 import {ArrowRight,ArrowUpRight,CalendarDays,ChevronRight,ExternalLink,FileCode2,Maximize2,Pencil,Plus,Printer,Search,Terminal,Trophy,ClipboardList,LockKeyhole,LogOut,UserMinus,UserPlus,Users,X} from 'lucide-react';
 import {api,errorMessage,useResource} from './api';
 import {BackLink,CopyButton,Countdown,Empty,ErrorBox,Legend,Loading,Modal,PageHeader,ProblemCell,SuccessBox,UserSearch,dateTime,displayUser} from './shared';
@@ -9,17 +10,11 @@ import styles from './Rooms.module.css';
 import {ContestDetailView,SubmissionsTable} from './ContestDetail';
 import {VirtualBoard} from './VirtualBoard';
 import {TableFit} from './TableFit';
-import {roomPhase,roomPhaseLabel} from './roomStatus';
+import {nextRoomTransition,roomPhase,roomPhaseLabel} from './roomStatus';
+import {useServerClock} from './serverClock';
 function platform(url:string){return url.includes('qoj.ac')?'QOJ':url.includes('/gym/')?'Codeforces Gym':'Codeforces'}
 function formatsForUrl(value:string){try{return ['qoj.ac','contest.ucup.ac'].includes(new URL(value).hostname.replace(/^www\./,''))?['ICPC','CCPC','OI','IOI']:['ICPC','CCPC']}catch{return ['ICPC','CCPC']}}
 function roomStarted(room:Room,at?:number){return new Date(room.startsAt).getTime()<=(at??new Date(room.serverNow||Date.now()).getTime())}
-function useServerClock(serverNow?:string){
-  const [clock,setClock]=useState<number>();
-  const offset=useRef(0);
-  useEffect(()=>{const time=serverNow?Date.parse(serverNow):NaN;offset.current=Number.isFinite(time)?time-Date.now():0;setClock(Date.now()+offset.current);},[serverNow]);
-  useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()+offset.current),500);return()=>clearInterval(timer);},[]);
-  return clock;
-}
 type RegistrationAction={room:Room;participant:Participant;remove?:boolean;fromManager?:boolean};
 function RegistrationDialog({action,clock,english=false,onClose,onDone}:{action:RegistrationAction;clock?:number;english?:boolean;onClose:()=>void;onDone:()=>Promise<void>|void}){
   const {room,participant,remove}=action,closed=roomStarted(room,clock);
@@ -42,13 +37,20 @@ function RegistrationDialog({action,clock,english=false,onClose,onDone}:{action:
   </Modal>;
 }
 export function RoomList({user}:{user:User}){
+  const router=useRouter();
   const result=useResource<Room[]>('/api/rooms',15000),[create,setCreate]=useState(false),[search,setSearch]=useState(''),[action,setAction]=useState<RegistrationAction>();
-  const clock=useServerClock(result.data?.[0]?.serverNow),rooms=(result.data||[]).filter(room=>room.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
-  return <><PageHeader eyebrow="VIRTUAL PARTICIPATION" title="VP 列表" actions={<button className="button button-primary" onClick={()=>setCreate(true)}><Plus size={17}/>创建 VP 房间</button>}/><section className="card"><div className="table-toolbar"><div className="input-with-icon"><Search size={17}/><input aria-label="搜索VP名称" placeholder="搜索 VP 名称" value={search} onChange={e=>setSearch(e.target.value)}/></div><span className="muted small">{rooms.length} 场可见比赛</span></div><ErrorBox message={result.error} onRetry={result.reload}/>{result.loading?<Loading/>:!rooms.length?<Empty title={search?'没有找到这场比赛':'还没有可见的 VP 房间'} description={search?'换个名称试试。':'创建房间组织训练，或到消息中接受参赛邀请。创建房间不会自动报名。'} action={<button className="button button-secondary" onClick={()=>setCreate(true)}><Plus size={16}/>创建 VP 房间</button>}/>:<div className="table-scroll"><table className="data-table room-table"><thead><tr><th className="text-left">比赛名称</th><th>原站平台</th><th>开始时间 · 北京时间</th><th>参赛单位</th><th>我的身份</th><th/></tr></thead><tbody>{rooms.map(room=><tr key={room.id}><td className="text-left"><Link className="contest-link" href={'/vp/'+room.id}>{room.name}</Link><small className="row-subtitle"><i className={'status-dot status-'+roomPhase(room,clock??Date.parse(room.serverNow))}/>{roomPhaseLabel(roomPhase(room,clock??Date.parse(room.serverNow)))}</small></td><td><span className="platform-label">{platform(room.contestUrl)}</span></td><td className="time-value">{dateTime(room.startsAt)}</td><td><span className="participant-count"><Users size={14}/>{room.participants?.length||0}</span></td><td><span className="badge badge-neutral">{room.participation?(room.participation.type==='team'?'队伍参赛':'个人参赛'):room.createdBy===user.id?'创建者 · 未参赛':'未参赛'}</span></td><td><div className={styles.rowActions}><Link className="table-action" href={'/vp/'+room.id}>进入<ChevronRight size={15}/></Link>{room.participation&&<button className={styles.withdrawLink} disabled={roomStarted(room,clock)||room.participation.captainId!==user.id} title={roomStarted(room,clock)?'VP 已开始，不能取消报名':room.participation.captainId!==user.id?'请由队长取消队伍报名':'取消本房间报名'} onClick={()=>setAction({room,participant:room.participation!})}>取消报名</button>}</div></td></tr>)}</tbody></table></div>}</section>{create&&<RoomForm onClose={()=>setCreate(false)} onSaved={room=>{setCreate(false);window.location.assign('/vp/'+room.id);}}/>}{action&&<RegistrationDialog action={action} clock={clock} onClose={()=>setAction(undefined)} onDone={async()=>{await result.reload();setAction(undefined);}}/>}</>;
+  const allRooms=result.data;
+  const nextUpdate=useCallback((now:number)=>nextRoomTransition(allRooms??[],now),[allRooms]);
+  const clock=useServerClock(allRooms?.[0]?.serverNow,nextUpdate);
+  const query=search.toLocaleLowerCase(),rooms=(allRooms??[]).filter(room=>room.name.toLocaleLowerCase().includes(query));
+  return <><PageHeader eyebrow="VIRTUAL PARTICIPATION" title="VP 列表" actions={<button className="button button-primary" onClick={()=>setCreate(true)}><Plus size={17}/>创建 VP 房间</button>}/><section className="card"><div className="table-toolbar"><div className="input-with-icon"><Search size={17}/><input aria-label="搜索VP名称" placeholder="搜索 VP 名称" value={search} onChange={e=>setSearch(e.target.value)}/></div><span className="muted small">{rooms.length} 场可见比赛</span></div><ErrorBox message={result.error} onRetry={result.reload}/>{result.loading?<Loading/>:!rooms.length?<Empty title={search?'没有找到这场比赛':'还没有可见的 VP 房间'} description={search?'换个名称试试。':'创建房间组织训练，或到消息中接受参赛邀请。创建房间不会自动报名。'} action={<button className="button button-secondary" onClick={()=>setCreate(true)}><Plus size={16}/>创建 VP 房间</button>}/>:<div className="table-scroll"><table className="data-table room-table"><thead><tr><th className="text-left">比赛名称</th><th>原站平台</th><th>开始时间 · 北京时间</th><th>参赛单位</th><th>我的身份</th><th/></tr></thead><tbody>{rooms.map(room=><tr key={room.id}><td className="text-left"><Link className="contest-link" href={'/vp/'+room.id}>{room.name}</Link><small className="row-subtitle"><i className={'status-dot status-'+roomPhase(room,clock??Date.parse(room.serverNow))}/>{roomPhaseLabel(roomPhase(room,clock??Date.parse(room.serverNow)))}</small></td><td><span className="platform-label">{platform(room.contestUrl)}</span></td><td className="time-value">{dateTime(room.startsAt)}</td><td><span className="participant-count"><Users size={14}/>{room.participants?.length||0}</span></td><td><span className="badge badge-neutral">{room.participation?(room.participation.type==='team'?'队伍参赛':'个人参赛'):room.createdBy===user.id?'创建者 · 未参赛':'未参赛'}</span></td><td><div className={styles.rowActions}><Link className="table-action" href={'/vp/'+room.id}>进入<ChevronRight size={15}/></Link>{room.participation&&<button className={styles.withdrawLink} disabled={roomStarted(room,clock)||room.participation.captainId!==user.id} title={roomStarted(room,clock)?'VP 已开始，不能取消报名':room.participation.captainId!==user.id?'请由队长取消队伍报名':'取消本房间报名'} onClick={()=>setAction({room,participant:room.participation!})}>取消报名</button>}</div></td></tr>)}</tbody></table></div>}</section>{create&&<RoomForm onClose={()=>setCreate(false)} onSaved={room=>{setCreate(false);router.push('/vp/'+room.id);}}/>}{action&&<RegistrationDialog action={action} clock={clock} onClose={()=>setAction(undefined)} onDone={async()=>{await result.reload();setAction(undefined);}}/>}</>;
 }
 export function RoomView({id,tab='home',printId,user}:{id:string;tab?:'home'|'rank'|'print'|'mysubmit';printId?:string;user:User}){
+  const router=useRouter();
   const result=useResource<Room>('/api/rooms/'+encodeURIComponent(id),10000),[edit,setEdit]=useState(false),[invite,setInvite]=useState(false),[action,setAction]=useState<RegistrationAction>();
-  const clock=useServerClock(result.data?.serverNow);
+  const {startsAt,endsAt,durationSeconds,serverNow}=result.data??{};
+  const nextUpdate=useCallback((now:number)=>startsAt?nextRoomTransition([{startsAt,endsAt,durationSeconds}],now):Infinity,[startsAt,endsAt,durationSeconds]);
+  const clock=useServerClock(serverNow,nextUpdate);
   if(result.loading)return <Loading/>;
   if(result.error)return <><BackLink href="/vp" label="VP list"/><ErrorBox englishMessage="This room is unavailable or your registration has changed. Return to VP rooms or refresh." message={result.error} onRetry={result.reload}/></>;
   const room=result.data;if(!room)return null;if(printId)return <PrintDetail id={printId} roomId={id}/>;
@@ -56,7 +58,7 @@ export function RoomView({id,tab='home',printId,user}:{id:string;tab?:'home'|'ra
   function remove(participant:Participant,fromManager=false){setInvite(false);setAction({room:room!,participant,remove:true,fromManager});}
   function closeAction(){const reopen=action?.fromManager;setAction(undefined);if(reopen)setInvite(true);}
   async function registrationChanged(){
-    if(!canManage){window.location.assign('/vp');return;}
+    if(!canManage){router.push('/vp');return;}
     const reopen=action?.fromManager;await result.reload();setAction(undefined);if(reopen)setInvite(true);
   }
   return <div className="room-view"><nav className="room-tabs" aria-label="Contest navigation"><BackLink href="/vp" label="VP list"/>{[['home','Overview',''],['rank','Virtual Board','/rank'],['mysubmit','My submissions','/mysubmit'],['print','Virtual printing','/print']].map(([key,label,suffix])=><Link href={'/vp/'+id+suffix} className={tab===key?'active':''} key={key}>{key==='home'?<CalendarDays size={17}/>:key==='rank'?<Trophy size={17}/>:key==='mysubmit'?<ClipboardList size={17}/>:<Printer size={17}/>} {label}</Link>)}</nav>

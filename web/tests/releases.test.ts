@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {handleRequest} from '../lib/cloud';
@@ -16,6 +16,14 @@ test('public release manifest is validated and does not require database or cred
     writeFileSync(file,JSON.stringify(valid));
     const response=await request();assert.equal(response.status,200);assert.equal(response.headers.get('Cache-Control'),'no-store');
     const {data}=await response.json();assert.deepEqual(data,{version:'0.9.0',revision,sha256,sourceUrl:valid.sourceUrl});
+    const replacement=join(root,'replacement.json');
+    writeFileSync(replacement,JSON.stringify({...valid,version:'0.9.1'}));
+    renameSync(replacement,file);
+    const concurrent=await Promise.all(Array.from({length:40},()=>request()));
+    for(const item of concurrent) {
+      assert.equal(item.status,200);
+      assert.deepEqual(await item.json(),{data:{...data,version:'0.9.1'}});
+    }
     for(const mutation of [{sourceUrl:'https://evil.example/terminal.tar.gz'},{sha256:'abc'},{revision:'not-a-revision'},{sourceUrl:valid.sourceUrl+'?token=secret'},{version:'bad'}]) {
       writeFileSync(file,JSON.stringify({...valid,...mutation}));const invalid=await request();assert.equal(invalid.status,503);assert(!JSON.stringify(await invalid.json()).includes(root));
     }

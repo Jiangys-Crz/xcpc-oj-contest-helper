@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {Countdown} from '../components/shared';
-import {roomPhase,roomPhaseLabel} from '../components/roomStatus';
+import {nextRoomTransition,roomPhase,roomPhaseLabel} from '../components/roomStatus';
 
 const startsAt='2026-10-31T01:00:00.000Z',endsAt='2026-10-31T06:00:00.000Z';
 const schedule={startsAt,endsAt,durationSeconds:60};
@@ -26,6 +26,16 @@ test('changed schedules are recalculated rather than retaining an obsolete phase
   assert.equal(roomPhase({...schedule,startsAt:new Date(at+60000).toISOString()},at),'upcoming');
   assert.equal(roomPhase({...schedule,endsAt:new Date(at).toISOString()},at),'ended');
   assert.deepEqual(schedule,{startsAt,endsAt,durationSeconds:60});
+});
+
+test('room clocks only wake for the next start or end',()=>{
+  const schedules=[{startsAt:'invalid'},schedule,{startsAt:endsAt,durationSeconds:120}];
+  assert.equal(nextRoomTransition(schedules,start-1),start);
+  assert.equal(nextRoomTransition(schedules,start),end);
+  assert.equal(nextRoomTransition(schedules,end),end+120000);
+  assert.equal(nextRoomTransition(schedules,end+120000),Infinity);
+  assert.equal(nextRoomTransition([],start),Infinity);
+  assert.equal(nextRoomTransition([{startsAt}],start),Infinity);
 });
 
 test('all three list phases have Chinese and corresponding English labels',()=>{

@@ -69,4 +69,6 @@ runuser -u xcpc-vp -- env PM2_HOME=/home/paa/xcpc-vp-system/shared/pm2 \
 
 后续代码提交统一使用 [GitHub 仓库](https://github.com/Jiangys-Crz/xcpc-oj-contest-helper)的 `main` 分支，终端更新包发布到公网服务器；本地 `origin` 和默认推送目标均指向该仓库。原 Gitee 仓库已删除，不再作为源码、推送或更新来源。
 
-终端的 `xcpc update` 和 `xcpc update --cloud` 默认从公网服务器下载已发布的源码包，不自动回退到 GitHub。仅显式 `xcpc update --github` 使用 GitHub `main`。源码包上传到 `shared/public/downloads/terminal/REVISION.tar.gz`，验证散列后再原子切换清单，供终端默认更新、旧版迁移及一键安装使用；包一旦发布不要改变内容。公开清单必须引用已经推送到 GitHub 的提交。Caddy 只公开这个下载目录，账号配置和数据库不在公开目录中。
+终端的 `xcpc update` 和 `xcpc update --cloud` 默认从公网服务器下载已发布的源码包，仅显式 `xcpc update --github` 使用 GitHub `main`。把源码包先上传到同一文件系统的非公开位置，验证散列后原子改名为 `shared/public/downloads/terminal/REVISION.tar.gz`，再原子切换清单。已发布的包保持内容不变。公开清单必须引用已经推送到 GitHub 的提交。
+
+Caddy 直接提供终端包、Windows 先决组件和 `/_next/static/` 构建资源。终端包支持字节范围请求，正常文件响应可按不可变资源缓存一年。构建过程预先压缩 JS 和 CSS，由 Caddy 按客户端支持情况发送，应用进程继续处理页面和 API。
